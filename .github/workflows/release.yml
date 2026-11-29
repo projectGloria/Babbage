@@ -81,10 +81,10 @@ jobs:
       - name: Stage application payload
         shell: pwsh
         run: |
-           $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Stop"
           if (Test-Path stage) { Remove-Item -Recurse -Force stage }
           New-Item -ItemType Directory -Path stage | Out-Null
-           $exe = "src-tauri\target\release\babbage.exe"
+          $exe = "src-tauri\target\release\babbage.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           Copy-Item $exe "stage\babbage.exe"
 
