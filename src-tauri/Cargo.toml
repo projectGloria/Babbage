@@ -1,7 +1,7 @@
 [package]
 name = "babbage"
 version = "1.1.3"
-default-run = "babbage"
+default-run = "Babbage"
 description = "Blazing-fast local file and content search"
 authors = ["Charles Babbage"]
 edition = "2024"
@@ -106,3 +106,7 @@ smart-embeddings = ["dep:ort"]
 # once upstream exposes the environment.
 [patch.crates-io]
 paddleocr_rs_onnx = { path = "vendor/paddleocr_rs_onnx" }
+
+[[bin]]
+name = "Babbage"
+path = "src/main.rs"

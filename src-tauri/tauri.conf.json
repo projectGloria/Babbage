@@ -55,5 +55,6 @@
     "macOS": {
       "infoPlist": "Info.plist"
     }
-  }
+  },
+  "mainBinaryName": "Babbage"
 }
