@@ -57,15 +57,16 @@ pub fn for_each_page_image(
             let Ok(stream) = doc.get_object(pdf_image.id).and_then(Object::as_stream) else {
                 continue;
             };
+            let (width, height) = match validate_image_header(doc, stream) {
+                Ok(dims) => dims,
+                Err(reason) => {
+                    on_skip(format!("page {page_no}: {reason}"));
+                    continue;
+                }
+            };
             // Reserve the decoded size before the decoder allocates it. The
             // permit travels with the image, so the reservation covers OCR and
             // is released as soon as the page is dropped.
-            let width = dict_u32(doc, &stream.dict, b"Width");
-            let height = dict_u32(doc, &stream.dict, b"Height");
-            let (Some(width), Some(height)) = (width, height) else {
-                on_skip(format!("page {page_no}: missing Width or Height"));
-                continue;
-            };
             let permit = crate::util::budget::decode_budget()
                 .acquire(crate::util::budget::rgba_bytes(width, height));
             match decode_image_stream(doc, stream) {
@@ -99,8 +100,9 @@ pub fn page_images(
     out
 }
 
-/// Decodes one image XObject stream into pixels.
-pub fn decode_image_stream(doc: &Document, stream: &Stream) -> Result<DynamicImage, String> {
+/// Validates dimensions, mask flag, and terminal codec before acquiring a
+/// decode-budget permit or allocating pixel buffers.
+fn validate_image_header(doc: &Document, stream: &Stream) -> Result<(u32, u32), String> {
     let dict = &stream.dict;
     let width = dict_u32(doc, dict, b"Width").ok_or("missing Width")?;
     let height = dict_u32(doc, dict, b"Height").ok_or("missing Height")?;
@@ -117,6 +119,33 @@ pub fn decode_image_stream(doc: &Document, stream: &Stream) -> Result<DynamicIma
     {
         return Err("stencil mask, not an image".into());
     }
+    let filters: Vec<Vec<u8>> = stream
+        .filters()
+        .map(|f| f.into_iter().map(<[u8]>::to_vec).collect())
+        .unwrap_or_default();
+    match filters.last().map(Vec::as_slice) {
+        Some(b"JPXDecode") => return Err("JPEG 2000 images are not supported".into()),
+        Some(b"CCITTFaxDecode") | Some(b"CCF") => {
+            return Err("CCITT fax images are not supported".into());
+        }
+        Some(b"JBIG2Decode") => return Err("JBIG2 images are not supported".into()),
+        _ => {}
+    }
+    Ok((width, height))
+}
+
+fn jpeg_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(MAX_PDF_IMAGE_PIXELS.saturating_mul(4));
+    limits
+}
+
+/// Decodes one image XObject stream into pixels.
+pub fn decode_image_stream(doc: &Document, stream: &Stream) -> Result<DynamicImage, String> {
+    let (width, height) = validate_image_header(doc, stream)?;
+    let dict = &stream.dict;
 
     let filters: Vec<Vec<u8>> = stream
         .filters()
@@ -128,7 +157,24 @@ pub fn decode_image_stream(doc: &Document, stream: &Stream) -> Result<DynamicIma
     match terminal {
         Some(b"DCTDecode") | Some(b"DCT") => {
             let jpeg = unwrap_prefix_filters(stream, &filters)?;
-            let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            let mut dim_reader = image::ImageReader::with_format(
+                std::io::Cursor::new(&jpeg),
+                image::ImageFormat::Jpeg,
+            );
+            dim_reader.limits(jpeg_decode_limits());
+            let (jw, jh) = dim_reader
+                .into_dimensions()
+                .map_err(|e| format!("JPEG header decode failed: {e}"))?;
+            if jw == 0 || jh == 0 || u64::from(jw) * u64::from(jh) > MAX_PDF_IMAGE_PIXELS {
+                return Err(format!("JPEG {jw}x{jh} exceeds the pixel budget"));
+            }
+            let mut reader = image::ImageReader::with_format(
+                std::io::Cursor::new(&jpeg),
+                image::ImageFormat::Jpeg,
+            );
+            reader.limits(jpeg_decode_limits());
+            let img = reader
+                .decode()
                 .map_err(|e| format!("JPEG decode failed: {e}"))?;
             return Ok(img);
         }

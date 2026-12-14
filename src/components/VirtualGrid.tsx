@@ -88,6 +88,16 @@ export function VirtualGrid<T>({
   const contentHeight = totalRows > 0 ? totalRows * rowH - gap + padY + PAD_Y + 24 : 0;
 
   useEffect(() => {
+    const maxScroll = Math.max(0, contentHeight - size.height);
+    if (scrollTop > maxScroll) {
+      if (scrollRef.current && scrollRef.current.scrollTop > maxScroll) {
+        scrollRef.current.scrollTop = maxScroll;
+      }
+      setScrollTop(maxScroll);
+    }
+  }, [contentHeight, size.height, scrollTop]);
+
+  useEffect(() => {
     onColumns?.(cols);
   }, [cols, onColumns]);
 
@@ -114,7 +124,9 @@ export function VirtualGrid<T>({
 
   const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const next = e.currentTarget.scrollTop;
-    setScrollTop((prev) => (Math.abs(prev - next) >= rowH / 2 ? next : prev));
+    setScrollTop((prev) =>
+      (next === 0 && prev !== 0) || Math.abs(prev - next) >= rowH / 2 ? next : prev,
+    );
   };
 
   const rows: React.ReactNode[] = [];

@@ -128,6 +128,16 @@ struct HttpState {
     active: AtomicUsize,
 }
 
+/// Decrements `HttpState::active` on drop so a worker panic can never leak
+/// a connection slot.
+struct ActiveConnGuard(Arc<HttpState>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Backend for the server lifetime: the daemon when one is reachable
 /// (matching MCP session semantics), else a lazily-opened read-only local
 /// index, else none (initialize still answers; tools explain what is
@@ -212,8 +222,8 @@ fn serve_with_session(
         let result = std::thread::Builder::new()
             .name("babbage-http".to_string())
             .spawn(move || {
-                handle_connection(stream, &worker_state);
-                worker_state.active.fetch_sub(1, Ordering::Relaxed);
+                let guard = ActiveConnGuard(worker_state);
+                handle_connection(stream, &guard.0);
             });
         if result.is_err() {
             state.active.fetch_sub(1, Ordering::Relaxed);
@@ -524,21 +534,44 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
     let path = params.iter().find(|(k, _)| k == "path").map(|(_, v)| v.as_str());
 
     let payload = with_session(state, |session| {
-        let scope_paths = match super::agent_scope_paths(&session.scoped_roots(), path) {
+        let scoped_roots = match session.scoped_roots() {
+            Ok(roots) => roots,
+            Err(error) => return json!({"error": error}),
+        };
+        let excluded_exts = match session.excluded_extensions() {
+            Ok(exts) => exts,
+            Err(error) => return json!({"error": error}),
+        };
+        let scope_paths = match super::agent_scope_paths(&scoped_roots, path) {
             Ok(paths) => paths,
             Err(error) => return json!({"error": error}),
         };
         let effective = super::compose_query_scoped(&query, &scope_paths, None, None, false);
         match session.search_page(&effective, limit, 0) {
             Ok(response) => {
-                let results: Vec<Value> = response
+                let raw_len = response.results.len();
+                let allowed_results: Vec<_> = response
                     .results
                     .iter()
+                    .filter(|result| super::agent_path_allowed(&scoped_roots, &result.path))
+                    .collect();
+                let dropped = raw_len.saturating_sub(allowed_results.len());
+                let results: Vec<Value> = allowed_results
+                    .iter()
                     .map(|result| {
+                        let snippet = if super::agent_read_allowed(
+                            &scoped_roots,
+                            &excluded_exts,
+                            &result.path,
+                        ) {
+                            result.snippet.as_deref()
+                        } else {
+                            None
+                        };
                         json!({
                             "path": result.path,
                             "score": result.score,
-                            "snippet": result.snippet,
+                            "snippet": snippet,
                             "match_type": result.match_type,
                             "size": result.file_size,
                             "modified": result.modified,
@@ -547,7 +580,7 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
                     .collect();
                 json!({
                     "results": results,
-                    "total": response.total,
+                    "total": response.total.saturating_sub(dropped),
                     "mode": response.mode,
                     "returned": results.len(),
                     "as_of": super::now_unix_secs(),
@@ -570,15 +603,27 @@ fn parse_query_params(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn url_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                    out.push(byte);
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
                     i += 3;
                 } else {
                     out.push(b'%');
@@ -906,6 +951,8 @@ mod tests {
         assert_eq!(url_decode("a%20b+c"), "a b c");
         assert_eq!(url_decode("100%25"), "100%");
         assert_eq!(url_decode("bad%zz"), "bad%zz");
+        assert_eq!(url_decode("%€"), "%€");
+        assert_eq!(url_decode("%20"), " ");
     }
 
     #[test]

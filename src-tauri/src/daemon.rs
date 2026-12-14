@@ -36,10 +36,33 @@ fn socket_name() -> std::io::Result<interprocess::local_socket::Name<'static>> {
     socket_path().to_fs_name::<GenericFilePath>()
 }
 
+/// Per-user Windows named pipe name so multiple users on the same machine do
+/// not collide on `\\.\pipe\babbage`.
+#[cfg(windows)]
+pub fn windows_pipe_name() -> String {
+    let raw = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let suffix = if sanitized.is_empty() {
+        "user"
+    } else {
+        sanitized.as_str()
+    };
+    format!("babbage-{suffix}")
+}
+
 #[cfg(windows)]
 fn socket_name() -> std::io::Result<interprocess::local_socket::Name<'static>> {
     use interprocess::local_socket::{GenericNamespaced, ToNsName};
-    "babbage".to_ns_name::<GenericNamespaced>()
+    windows_pipe_name().to_ns_name::<GenericNamespaced>()
 }
 
 pub fn request(method: &str, mut params: Value) -> Result<Value, String> {

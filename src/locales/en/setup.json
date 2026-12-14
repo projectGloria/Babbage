@@ -91,6 +91,8 @@
     "folders_other": "{{count}} folders",
     "staysLocal": "Everything stays on this computer.",
     "downloadToContinue": "Download {{engine}} to continue.",
+    "ocrOptional": "You can download an OCR pack later in Settings.",
+    "skipForNow": "Skip for now",
     "back": "Back",
     "continue": "Continue",
     "startIndexing": "Start indexing"

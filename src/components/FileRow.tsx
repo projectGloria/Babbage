@@ -20,6 +20,7 @@ export const FILE_ROW_HEIGHT = 52;
 
 export const FileRow = React.memo(function FileRow({
   item,
+  index,
   query = "",
   selected = false,
   showThumbs = false,
@@ -28,12 +29,13 @@ export const FileRow = React.memo(function FileRow({
   onContextMenu,
 }: {
   item: FileRowItem;
+  index: number;
   query?: string;
   selected?: boolean;
   showThumbs?: boolean;
-  onSelect: () => void;
-  onOpen: () => void;
-  onContextMenu?: (x: number, y: number) => void;
+  onSelect: (index: number) => void;
+  onOpen: (path: string) => void;
+  onContextMenu?: (x: number, y: number, index: number) => void;
 }) {
   const eligible = showThumbs && !item.is_dir && isThumbImage(item.filename);
   const { t } = useTranslation("common");
@@ -46,18 +48,18 @@ export const FileRow = React.memo(function FileRow({
       role="option"
       aria-selected={selected}
       title={item.path}
-      onClick={onSelect}
-      onDoubleClick={onOpen}
+      onClick={() => onSelect(index)}
+      onDoubleClick={() => onOpen(item.path)}
       // Hover selects so Space previews the hovered row; mousemove (not
       // mouseenter) so keyboard scrolling doesn't steal the selection.
       onMouseMove={() => {
-        if (!selected) onSelect();
+        if (!selected) onSelect(index);
       }}
       onContextMenu={(e) => {
         if (!onContextMenu) return;
         e.preventDefault();
-        onSelect();
-        onContextMenu(e.clientX, e.clientY);
+        onSelect(index);
+        onContextMenu(e.clientX, e.clientY, index);
       }}
       draggable
       onDragStart={(e) => {
@@ -97,6 +99,10 @@ export const FileRow = React.memo(function FileRow({
   prev.item.file_size === next.item.file_size &&
   prev.item.modified === next.item.modified &&
   prev.item.is_dir === next.item.is_dir &&
+  prev.index === next.index &&
   prev.query === next.query &&
   prev.selected === next.selected &&
-  prev.showThumbs === next.showThumbs);
+  prev.showThumbs === next.showThumbs &&
+  prev.onSelect === next.onSelect &&
+  prev.onOpen === next.onOpen &&
+  prev.onContextMenu === next.onContextMenu);

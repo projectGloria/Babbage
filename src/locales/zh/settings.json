@@ -99,6 +99,8 @@
     "empty": "尚未监视任何目录。",
     "stopWatching": "停止监视 {{dir}}",
     "drop": "将文件夹拖放到此处以添加监视",
+    "browse": "选择文件夹…",
+    "browseTitle": "选择要监视的文件夹",
     "placeholder": "/absolute/path/to/directory",
     "add": "添加",
     "summary": "已索引 {{files}} 个文件，共 {{folders}} 个文件夹"
@@ -291,6 +293,7 @@
     "notDownloadedBold": "关于 → 重新运行设置向导",
     "note": "默认语义层已内置。这些文件会预取可选的神经层以供离线使用。",
     "download": "下载",
+    "retry": "重试",
     "starting": "开始中…",
     "delete": "删除文件",
     "deleteHint": "删除已下载的模型文件以释放空间。",

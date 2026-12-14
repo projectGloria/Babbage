@@ -68,6 +68,17 @@ pub fn is_active_ignored(path: &Path, is_dir: bool) -> bool {
         .unwrap_or(false)
 }
 
+fn dir_key(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(dir.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        dir.to_path_buf()
+    }
+}
+
 impl IgnoreSet {
     /// Empty set: nothing is ignored.
     pub fn empty() -> Self {
@@ -92,7 +103,7 @@ impl IgnoreSet {
                 if let Ok(raw) = std::fs::read_to_string(&file) {
                     let rules = parse(&raw, set.case_insensitive);
                     if !rules.is_empty() {
-                        set.rules.entry(dir.clone()).or_default().extend(rules);
+                        set.rules.entry(dir_key(dir)).or_default().extend(rules);
                     }
                 }
             }
@@ -118,8 +129,9 @@ impl IgnoreSet {
         let mut applicable: Vec<(&Path, &[Rule])> = Vec::new();
         let mut cursor = Some(path);
         while let Some(dir) = cursor {
-            if let Some((key, rules)) = self.rules.get_key_value(dir) {
-                applicable.push((key.as_path(), rules.as_slice()));
+            let key = dir_key(dir);
+            if let Some(rules) = self.rules.get(&key) {
+                applicable.push((dir, rules.as_slice()));
             }
             cursor = dir.parent();
         }
@@ -245,55 +257,138 @@ fn parse(raw: &str, case_insensitive: bool) -> Vec<Rule> {
     rules
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    /// `**` or `**/` — matches any run of characters including `/`.
+    DoubleStar,
+    /// `*` — matches any run of non-`/` characters.
+    Star,
+    /// `?` — matches one non-`/` character.
+    AnyNonSlash,
+    /// `[...]` starting at index in `p` — matches one non-`/` character in the class.
+    Class(usize),
+    /// Literal character.
+    Literal(char),
+}
+
 /// gitignore-flavored glob match over one candidate string.
 ///
 /// `*` matches any run without `/`, `?` one non-`/` character, `**` any run
 /// including separators, and `[a-z]` / `[!a-z]` are character classes.
+///
+/// Runs in O(P * T) time using iterative DP with consecutive-wildcard
+/// collapsing so adversarial patterns like `**/**/**/**/**/**/foo` never
+/// backtrack exponentially.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_impl(&p, &t)
-}
 
-fn glob_impl(p: &[char], t: &[char]) -> bool {
-    let Some((&head, rest)) = p.split_first() else {
-        return t.is_empty();
-    };
-    match head {
-        '*' => {
-            if rest.first() == Some(&'*') {
-                // `**`: crosses separators. A following `/` is swallowed so
-                // `**/x` also matches `x`.
-                let after = if rest.get(1) == Some(&'/') {
-                    &rest[2..]
+    let mut tokens: Vec<GlobToken> = Vec::with_capacity(p.len());
+    let mut pi = 0usize;
+    while pi < p.len() {
+        match p[pi] {
+            '*' => {
+                if p.get(pi + 1) == Some(&'*') {
+                    // `**`: crosses separators. A following `/` is swallowed so
+                    // `**/x` also matches `x`.
+                    pi += if p.get(pi + 2) == Some(&'/') { 3 } else { 2 };
+                    match tokens.last_mut() {
+                        Some(GlobToken::DoubleStar) => {}
+                        Some(last @ GlobToken::Star) => *last = GlobToken::DoubleStar,
+                        _ => tokens.push(GlobToken::DoubleStar),
+                    }
                 } else {
-                    &rest[1..]
-                };
-                (0..=t.len()).any(|i| glob_impl(after, &t[i..]))
-            } else {
-                // `*`: any run without `/`.
-                (0..=t.len())
-                    .take_while(|&i| !t[..i].contains(&'/'))
-                    .any(|i| glob_impl(rest, &t[i..]))
+                    pi += 1;
+                    if !matches!(
+                        tokens.last(),
+                        Some(GlobToken::Star | GlobToken::DoubleStar)
+                    ) {
+                        tokens.push(GlobToken::Star);
+                    }
+                }
+            }
+            '?' => {
+                pi += 1;
+                tokens.push(GlobToken::AnyNonSlash);
+            }
+            '[' => {
+                if let Some((_, next)) = match_class(&p, pi, '\0') {
+                    tokens.push(GlobToken::Class(pi));
+                    pi = next;
+                } else {
+                    // Unterminated class: `[` is a literal.
+                    tokens.push(GlobToken::Literal('['));
+                    pi += 1;
+                }
+            }
+            ch => {
+                pi += 1;
+                tokens.push(GlobToken::Literal(ch));
             }
         }
-        '?' => !t.is_empty() && t[0] != '/' && glob_impl(rest, &t[1..]),
-        '[' => {
-            let Some((&first, tail)) = t.split_first() else {
-                return false;
-            };
-            if first == '/' {
-                return false;
-            }
-            match match_class(p, 0, first) {
-                Some((matched, next)) if matched => glob_impl(&p[next..], tail),
-                Some((_, _)) => false,
-                // Unterminated class: `[` is a literal.
-                None => t[0] == '[' && glob_impl(rest, tail),
-            }
-        }
-        ch => t.first() == Some(&ch) && glob_impl(rest, &t[1..]),
     }
+
+    let n = t.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    let mut next = vec![false; n + 1];
+
+    for tok in tokens {
+        next.fill(false);
+        let mut any = false;
+        match tok {
+            GlobToken::DoubleStar => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                    any |= seen;
+                }
+            }
+            GlobToken::Star => {
+                for j in 0..=n {
+                    let matched = dp[j] || (j > 0 && t[j - 1] != '/' && next[j - 1]);
+                    next[j] = matched;
+                    any |= matched;
+                }
+            }
+            GlobToken::AnyNonSlash => {
+                for j in 0..n {
+                    if dp[j] && t[j] != '/' {
+                        next[j + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobToken::Class(start) => {
+                for j in 0..n {
+                    if dp[j]
+                        && t[j] != '/'
+                        && matches!(match_class(&p, start, t[j]), Some((true, _)))
+                    {
+                        next[j + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            GlobToken::Literal(ch) => {
+                for j in 0..n {
+                    if dp[j] && t[j] == ch {
+                        next[j + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
 }
 
 /// Matches a `[...]` class starting at `p[start]`. Returns whether the
@@ -573,5 +668,18 @@ unterminated_[abc
         assert!(set.is_ignored(&dir.join("a/b/c/d/deep.bak"), false));
         assert!(!set.is_ignored(&dir.join("a/b/c/d/deep.bak.txt"), false));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adversarial_repeated_double_stars_do_not_backtrack_exponentially() {
+        let long_path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/bar";
+        let start = std::time::Instant::now();
+        assert!(!glob_match("**/**/**/**/**/**/foo", long_path));
+        assert!(glob_match("**/**/**/**/**/**/bar", long_path));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(10),
+            "glob_match took {:?}",
+            start.elapsed()
+        );
     }
 }

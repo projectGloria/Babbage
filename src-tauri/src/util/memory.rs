@@ -163,24 +163,26 @@ pub fn kill_webview_processes() {
     }
 }
 
-/// Process IDs of live processes whose parent is `parent` and whose image
-/// name is `msedgewebview2.exe`, via a Toolhelp32 snapshot.
+/// Process IDs of live `msedgewebview2.exe` descendants of `parent`, walked
+/// transitively via a Toolhelp32 snapshot so grandchild renderer/GPU processes
+/// are not orphaned when the webview is torn down.
 ///
 /// An empty result covers every failure mode (snapshot could not be created,
 /// iteration failed) — callers treat "unknown" the same as "none".
 #[cfg(windows)]
 fn windows_webview_children(parent: u32) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    let mut children = Vec::new();
+    let mut by_parent: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
     unsafe {
         let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             Ok(handle) => handle,
-            Err(_) => return children,
+            Err(_) => return Vec::new(),
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -188,17 +190,17 @@ fn windows_webview_children(parent: u32) -> Vec<u32> {
         };
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
-                if entry.th32ParentProcessID == parent {
-                    let name_len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&unit| unit == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
-                    if name.eq_ignore_ascii_case("msedgewebview2.exe") {
-                        children.push(entry.th32ProcessID);
-                    }
-                }
+                let name_len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+                let is_webview = name.eq_ignore_ascii_case("msedgewebview2.exe");
+                by_parent
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push((entry.th32ProcessID, is_webview));
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
                 }
@@ -206,7 +208,27 @@ fn windows_webview_children(parent: u32) -> Vec<u32> {
         }
         let _ = CloseHandle(snapshot);
     }
-    children
+
+    let mut webview_pids = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(parent);
+    let mut queue = VecDeque::new();
+    queue.push_back(parent);
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(children) = by_parent.get(&curr) {
+            for &(child_pid, is_webview) in children {
+                if visited.insert(child_pid) {
+                    queue.push_back(child_pid);
+                    if is_webview {
+                        webview_pids.push(child_pid);
+                    }
+                }
+            }
+        }
+    }
+
+    webview_pids
 }
 
 #[cfg(test)]

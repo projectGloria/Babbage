@@ -295,13 +295,13 @@ pub fn compile_with_aliases(raw: &str, aliases: &[(String, Vec<String>)]) -> Int
             ),
             (
                 r"(?i)\b(?:spreadsheets?|excel)\b",
-                "type:doc",
-                "Type: documents",
+                "type:sheet",
+                "Type: spreadsheets",
             ),
             (
                 r"(?i)\b(?:presentations?|slides?)\b",
-                "type:doc",
-                "Type: documents",
+                "type:presentation",
+                "Type: presentations",
             ),
             (
                 r"(?i)\b(?:folders?|directories|directory)\b",
@@ -349,7 +349,7 @@ pub fn compile_with_aliases(raw: &str, aliases: &[(String, Vec<String>)]) -> Int
             }
             let alternation = words
                 .iter()
-                .map(|w| regex::escape(w))
+                .map(|w| regex::escape(w).replace('\\', "\\\\").replace('"', "\\\""))
                 .collect::<Vec<_>>()
                 .join("|");
             let raw = format!("re:\"(?i)({})\"", alternation);
@@ -462,6 +462,46 @@ mod tests {
         let intent = compile("docker error");
         assert!(intent.chips.is_empty());
         assert_eq!(intent.query, "docker error");
+    }
+
+    #[test]
+    fn spreadsheets_and_presentations_map_to_distinct_types() {
+        let sheet = compile("budget spreadsheets");
+        assert!(sheet.query.contains("type:sheet"), "got {}", sheet.query);
+        let excel = compile("q4 excel");
+        assert!(excel.query.contains("type:sheet"), "got {}", excel.query);
+        let pres = compile("deck presentations");
+        assert!(
+            pres.query.contains("type:presentation"),
+            "got {}",
+            pres.query
+        );
+        let slides = compile("roadmap slides");
+        assert!(
+            slides.query.contains("type:presentation"),
+            "got {}",
+            slides.query
+        );
+    }
+
+    #[test]
+    fn alias_expansion_escapes_quotes_and_backslashes_for_lexer() {
+        let aliases = vec![(
+            "cfg".to_string(),
+            vec![r#"a"b"#.to_string(), r"c\d".to_string()],
+        )];
+        let intent = compile_with_aliases("cfg", &aliases);
+        let tokens = crate::query::lexer::tokenize(&intent.query);
+        let regex_tok = tokens
+            .iter()
+            .find_map(|t| match t {
+                crate::query::lexer::Token::Regex(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .expect("expected regex token from alias expansion");
+        let re = regex::Regex::new(regex_tok).expect("expanded alias regex must compile");
+        assert!(re.is_match(r#"a"b"#));
+        assert!(re.is_match(r"c\d"));
     }
 }
 

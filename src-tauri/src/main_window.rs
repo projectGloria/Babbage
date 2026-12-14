@@ -16,7 +16,10 @@ pub const LABEL: &str = "main";
 static LAST_QUERY: Mutex<String> = Mutex::new(String::new());
 static RECENT_QUERIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static CREATED_TRANSPARENT: AtomicBool = AtomicBool::new(false);
-static LAST_APP_BOUNDS: Mutex<Option<((u32, u32), (i32, i32))>> = Mutex::new(None);
+type WindowBounds = ((u32, u32), (i32, i32));
+static LAST_APP_BOUNDS: Mutex<Option<WindowBounds>> = Mutex::new(None);
+/// Serializes window show/hide/toggle/mode-recreate transitions across threads.
+static WINDOW_OP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Set once the on-disk copy has been read (or found absent), so a missing
 /// file is not looked for again on every window open.
@@ -228,11 +231,27 @@ pub fn apply_mode(window: &WebviewWindow, app_mode: &str) {
     if launcher != CREATED_TRANSPARENT.load(Ordering::Relaxed) {
         // `transparent(...)` can only be configured at window creation time;
         // recreate so switching modes leaves no opaque-corner artifacts.
+        // Run off the caller's thread so an IPC handler invoking `apply_mode`
+        // finishes returning before the window is destroyed, and never call
+        // `kill_webview_processes()` right before recreating (that races with
+        // WebView2 initialization).
         let app_handle = window.app_handle().clone();
-        hide(&app_handle);
-        show(&app_handle);
+        std::thread::spawn(move || {
+            // Brief yield so the in-flight IPC reply flushes cleanly.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _guard = WINDOW_OP_LOCK.lock();
+            hide_locked(&app_handle, false);
+            for _ in 0..40 {
+                if app_handle.get_webview_window(LABEL).is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            show_locked(&app_handle);
+        });
         return;
     }
+    let _guard = WINDOW_OP_LOCK.lock();
     let _ = window.set_decorations(!launcher);
     let _ = window.set_skip_taskbar(launcher);
     let _ = window.set_always_on_top(false);
@@ -263,8 +282,7 @@ fn report_creation_failure(app: &AppHandle, error: &str) {
         .show(|_| {});
 }
 
-/// Shows the search window, creating it if it was hidden (destroyed).
-pub fn show(app: &AppHandle) {
+fn show_locked(app: &AppHandle) {
     let window = match existing(app) {
         Some(w) => w,
         None => match create(app) {
@@ -280,8 +298,13 @@ pub fn show(app: &AppHandle) {
     let _ = window.set_focus();
 }
 
-/// Hides the search window by destroying it, then returns freed memory.
-pub fn hide(app: &AppHandle) {
+/// Shows the search window, creating it if it was hidden (destroyed).
+pub fn show(app: &AppHandle) {
+    let _guard = WINDOW_OP_LOCK.lock();
+    show_locked(app);
+}
+
+fn hide_locked(app: &AppHandle, kill_webview: bool) {
     persist_last_query();
     if let Some(window) = existing(app) {
         if crate::config::BabbageConfig::load().app_mode == "app"
@@ -300,11 +323,19 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
         let _ = window.destroy();
     }
-    // WebKit/WebView helpers otherwise stay alive after the window is
-    // destroyed, keeping tens to hundreds of MB resident. Kill them and trim
-    // the allocator so the hidden app keeps only the Rust side.
-    crate::util::memory::kill_webview_processes();
-    crate::util::memory::trim_working_set();
+    if kill_webview {
+        // WebKit/WebView helpers otherwise stay alive after the window is
+        // destroyed, keeping tens to hundreds of MB resident. Kill them and trim
+        // the allocator so the hidden app keeps only the Rust side.
+        crate::util::memory::kill_webview_processes();
+        crate::util::memory::trim_working_set();
+    }
+}
+
+/// Hides the search window by destroying it, then returns freed memory.
+pub fn hide(app: &AppHandle) {
+    let _guard = WINDOW_OP_LOCK.lock();
+    hide_locked(app, true);
 }
 
 /// Shows the window if it is hidden, hides it if it is shown.
@@ -313,15 +344,16 @@ pub fn hide(app: &AppHandle) {
 /// `--toggle`, or a shortcut registered before a mode change should bring the
 /// window forward, not make a normal app vanish from the taskbar.
 pub fn toggle(app: &AppHandle) {
+    let _guard = WINDOW_OP_LOCK.lock();
     let should_hide = existing(app).is_some_and(|w| {
         w.is_visible().unwrap_or(false)
             && !w.is_minimized().unwrap_or(false)
             && w.is_focused().unwrap_or(false)
     });
     if should_hide && crate::config::BabbageConfig::load().app_mode != "app" {
-        hide(app);
+        hide_locked(app, true);
     } else {
-        show(app);
+        show_locked(app);
     }
 }
 

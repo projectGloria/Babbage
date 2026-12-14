@@ -99,6 +99,8 @@
     "empty": "Nothing watched yet.",
     "stopWatching": "Stop watching {{dir}}",
     "drop": "Drop folders here to add them for watching",
+    "browse": "Add folder…",
+    "browseTitle": "Choose folders to watch",
     "placeholder": "/absolute/path/to/directory",
     "add": "Add",
     "summary": "{{files}} files indexed across {{folders}} folders"
@@ -291,6 +293,7 @@
     "notDownloadedBold": "About → Run setup again",
     "note": "The default semantic tier is built in. These files pre-fetch the optional neural tier for offline use.",
     "download": "Download",
+    "retry": "Retry",
     "starting": "Starting…",
     "delete": "Delete files",
     "deleteHint": "Delete the downloaded model files to reclaim space.",

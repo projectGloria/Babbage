@@ -1,4 +1,6 @@
 use crate::config::BabbageConfig;
+use crate::embed::UnitStore;
+use crate::embed::visual::VisualStore;
 use crate::indexer::content::{
     ContentIndex, is_indexable_extension, is_indexable_file_name, read_text_content,
 };
@@ -10,7 +12,7 @@ use crate::indexer::walker::{
 };
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,16 +29,34 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct WatcherHandle {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+    helpers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
 impl WatcherHandle {
-    /// Signal the watcher to stop and wait for its thread to finish.
+    /// Signal the watcher and any background helper threads to stop, then wait
+    /// for all of them to finish.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        let helpers = {
+            let mut guard = self.helpers.lock();
+            std::mem::take(&mut *guard)
+        };
+        for handle in helpers {
+            let _ = handle.join();
+        }
     }
+}
+
+fn track_helper(
+    helpers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    handle: thread::JoinHandle<()>,
+) {
+    let mut guard = helpers.lock();
+    guard.retain(|h| !h.is_finished());
+    guard.push(handle);
 }
 
 impl Drop for WatcherHandle {
@@ -118,6 +138,7 @@ fn modified_secs(meta: &std::fs::Metadata) -> u64 {
 
 /// Applies a settled path, re-queueing fresh files until their size and mtime
 /// stop moving (browser saves often create then keep writing).
+#[allow(clippy::too_many_arguments)]
 fn apply_settled(
     path: PathBuf,
     pending: PendingUpsert,
@@ -125,10 +146,12 @@ fn apply_settled(
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
     queue: &mut PendingUpserts,
 ) {
     let Ok(meta) = std::fs::metadata(&path) else {
-        handle_path_remove(&path, metadata, content_index);
+        handle_path_remove(&path, metadata, content_index, unit_store, visual_store);
         return;
     };
 
@@ -156,7 +179,7 @@ fn apply_settled(
 
     if is_path_excluded(&path, cfg) || !path.exists() {
         if !path.exists() {
-            handle_path_remove(&path, metadata, content_index);
+            handle_path_remove(&path, metadata, content_index, unit_store, visual_store);
         }
         return;
     }
@@ -168,11 +191,15 @@ pub fn start_file_watcher(
     watched_dirs: Vec<PathBuf>,
     metadata: Arc<RwLock<MetadataStore>>,
     content_index: Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: Arc<RwLock<UnitStore>>,
+    visual_store: Arc<RwLock<VisualStore>>,
     config: Arc<RwLock<BabbageConfig>>,
     watcher_ok: Arc<AtomicBool>,
 ) -> WatcherHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
+    let helpers = Arc::new(Mutex::new(Vec::new()));
+    let helpers_thread = Arc::clone(&helpers);
     watcher_ok.store(false, Ordering::SeqCst);
 
     let thread = thread::spawn(move || {
@@ -180,8 +207,11 @@ pub fn start_file_watcher(
             watched_dirs,
             metadata,
             content_index,
+            unit_store,
+            visual_store,
             config,
             stop_thread,
+            helpers_thread,
             watcher_ok,
         );
     });
@@ -189,15 +219,20 @@ pub fn start_file_watcher(
     WatcherHandle {
         stop,
         thread: Some(thread),
+        helpers,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_watcher(
     watched_dirs: Vec<PathBuf>,
     metadata: Arc<RwLock<MetadataStore>>,
     content_index: Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: Arc<RwLock<UnitStore>>,
+    visual_store: Arc<RwLock<VisualStore>>,
     config: Arc<RwLock<BabbageConfig>>,
     stop: Arc<AtomicBool>,
+    helpers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
     watcher_ok: Arc<AtomicBool>,
 ) {
     let (tx, rx) = channel::<notify::Result<Event>>();
@@ -261,6 +296,8 @@ fn run_watcher(
                     &cfg,
                     &metadata,
                     &content_index,
+                    &unit_store,
+                    &visual_store,
                     &mut pending,
                 );
                 pending_commits += 1;
@@ -278,6 +315,10 @@ fn run_watcher(
                         &cfg,
                         &metadata,
                         &content_index,
+                        &unit_store,
+                        &visual_store,
+                        &stop,
+                        &helpers,
                         &mut pending,
                         Instant::now(),
                     );
@@ -288,7 +329,11 @@ fn run_watcher(
                         &cfg,
                         &metadata,
                         &content_index,
+                        &unit_store,
+                        &visual_store,
                         &rescan_running,
+                        &stop,
+                        &helpers,
                     );
                     batch_count += 1;
                     if batch_count >= 100 {
@@ -327,6 +372,10 @@ fn run_watcher(
                         &cfg,
                         &metadata,
                         &content_index,
+                        &unit_store,
+                        &visual_store,
+                        &stop,
+                        &helpers,
                         &mut pending,
                         Instant::now(),
                     );
@@ -337,7 +386,11 @@ fn run_watcher(
                         &cfg,
                         &metadata,
                         &content_index,
+                        &unit_store,
+                        &visual_store,
                         &rescan_running,
+                        &stop,
+                        &helpers,
                     );
                 }
                 Ok(Err(e)) => {
@@ -380,6 +433,7 @@ fn rescan_due(last: Option<Instant>, now: Instant) -> bool {
 
 /// Starts an overflow rescan when the cooldown allows it and nothing is
 /// already running. Returns whether a rescan was actually started.
+#[allow(clippy::too_many_arguments)]
 fn maybe_spawn_rescan(
     need_rescan: bool,
     last_rescan: &mut Option<Instant>,
@@ -387,13 +441,27 @@ fn maybe_spawn_rescan(
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
     running: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    helpers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
     let now = Instant::now();
-    if !need_rescan || !rescan_due(*last_rescan, now) {
+    if !need_rescan || !rescan_due(*last_rescan, now) || stop.load(Ordering::SeqCst) {
         return;
     }
-    if spawn_rescan(watched_dirs, cfg, metadata, content_index, running) {
+    if spawn_rescan(
+        watched_dirs,
+        cfg,
+        metadata,
+        content_index,
+        unit_store,
+        visual_store,
+        running,
+        stop,
+        helpers,
+    ) {
         *last_rescan = Some(now);
     }
 }
@@ -402,12 +470,17 @@ fn maybe_spawn_rescan(
 ///
 /// Returns `false` when a rescan is already in flight; the running pass is
 /// walking the same tree, so overlapping is never useful.
+#[allow(clippy::too_many_arguments)]
 fn spawn_rescan(
     watched_dirs: &[PathBuf],
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
     running: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    helpers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) -> bool {
     if running.swap(true, Ordering::SeqCst) {
         return false;
@@ -416,14 +489,32 @@ fn spawn_rescan(
     let cfg = cfg.clone();
     let metadata = Arc::clone(metadata);
     let content_index = Arc::clone(content_index);
+    let unit_store = Arc::clone(unit_store);
+    let visual_store = Arc::clone(visual_store);
     let running = Arc::clone(running);
-    thread::spawn(move || {
-        let changed = rescan_watched_dirs(&dirs, &cfg, &metadata, &content_index);
+    let stop = Arc::clone(stop);
+    let handle = thread::spawn(move || {
+        struct ResetRunning(Arc<AtomicBool>);
+        impl Drop for ResetRunning {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetRunning(running);
+        let changed = rescan_watched_dirs(
+            &dirs,
+            &cfg,
+            &metadata,
+            &content_index,
+            &unit_store,
+            &visual_store,
+            &stop,
+        );
         if changed > 0 {
             crate::say_err!("[Babbage Watcher] Rescan reconciled {} paths", changed);
         }
-        running.store(false, Ordering::SeqCst);
     });
+    track_helper(helpers, handle);
     true
 }
 
@@ -432,12 +523,24 @@ fn rescan_watched_dirs(
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
+    stop: &Arc<AtomicBool>,
 ) -> usize {
+    if stop.load(Ordering::SeqCst) {
+        return 0;
+    }
     let entries = walk_directories(watched_dirs, &cfg.excluded_dirs, cfg.include_ignored);
+    if stop.load(Ordering::SeqCst) {
+        return 0;
+    }
     let seen: HashSet<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 
     let mut changed = 0;
     for entry in &entries {
+        if stop.load(Ordering::SeqCst) {
+            return changed;
+        }
         if is_path_excluded(&entry.path, cfg) {
             continue;
         }
@@ -456,6 +559,10 @@ fn rescan_watched_dirs(
         }
         handle_file_upsert(&entry.path, metadata, content_index);
         changed += 1;
+    }
+
+    if stop.load(Ordering::SeqCst) {
+        return changed;
     }
 
     // Only roots that can be read can prove a path is gone; unmounted drives
@@ -478,11 +585,16 @@ fn rescan_watched_dirs(
             .collect()
     };
     for path in &stale {
-        handle_path_remove(path, metadata, content_index);
+        if stop.load(Ordering::SeqCst) {
+            return changed;
+        }
+        handle_path_remove(path, metadata, content_index, unit_store, visual_store);
         changed += 1;
     }
 
-    if let Some(c_index) = content_index.read().as_ref() {
+    if !stop.load(Ordering::SeqCst)
+        && let Some(c_index) = content_index.read().as_ref()
+    {
         let _ = c_index.commit();
     }
     changed
@@ -512,7 +624,8 @@ fn is_path_excluded(path: &Path, cfg: &BabbageConfig) -> bool {
             .map(|name| {
                 let is_sensitive = crate::indexer::walker::SENSITIVE_NAMES
                     .iter()
-                    .any(|s| name.eq_ignore_ascii_case(s));
+                    .any(|s| name.eq_ignore_ascii_case(s))
+                    || name.to_ascii_lowercase().ends_with(".env");
                 // Hidden/dot entries and sensitive directories are excluded.
                 is_sensitive
                     || (cfg.skip_hidden && name.starts_with('.'))
@@ -523,11 +636,16 @@ fn is_path_excluded(path: &Path, cfg: &BabbageConfig) -> bool {
 }
 
 /// Applies a single watcher event, returning how many index mutations occurred.
+#[allow(clippy::too_many_arguments)]
 fn handle_event(
     event: &Event,
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
+    stop: &Arc<AtomicBool>,
+    helpers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
     pending: &mut PendingUpserts,
     now: Instant,
 ) -> usize {
@@ -548,16 +666,24 @@ fn handle_event(
                     // the whole subtree has to be translated to the new prefix
                     // (and its content re-indexed) instead of being dropped.
                     if !new_excluded {
-                        handle_directory_rename(old_path, new_path, cfg, metadata, content_index);
+                        handle_directory_rename(
+                            old_path,
+                            new_path,
+                            cfg,
+                            metadata,
+                            content_index,
+                            stop,
+                            helpers,
+                        );
                         changes += 1;
                     } else if !old_excluded {
                         // Moved into an excluded location: drop the subtree.
-                        handle_path_remove(old_path, metadata, content_index);
+                        handle_path_remove(old_path, metadata, content_index, unit_store, visual_store);
                         changes += 1;
                     }
                 } else {
                     if !old_excluded {
-                        handle_path_remove(old_path, metadata, content_index);
+                        handle_path_remove(old_path, metadata, content_index, unit_store, visual_store);
                         changes += 1;
                     }
                     if !new_excluded {
@@ -571,7 +697,7 @@ fn handle_event(
             // Removes are safe during a pause: they only drop stale rows.
             for path in &event.paths {
                 if !is_path_excluded(path, cfg) {
-                    handle_path_remove(path, metadata, content_index);
+                    handle_path_remove(path, metadata, content_index, unit_store, visual_store);
                     changes += 1;
                 }
             }
@@ -593,7 +719,7 @@ fn handle_event(
                 if path.exists() {
                     pending.note(path.clone(), now);
                 } else {
-                    handle_path_remove(path, metadata, content_index);
+                    handle_path_remove(path, metadata, content_index, unit_store, visual_store);
                 }
                 changes += 1;
             }
@@ -601,7 +727,7 @@ fn handle_event(
         EventKind::Remove(_) => {
             for path in &event.paths {
                 if !is_path_excluded(path, cfg) {
-                    handle_path_remove(path, metadata, content_index);
+                    handle_path_remove(path, metadata, content_index, unit_store, visual_store);
                     changes += 1;
                 }
             }
@@ -655,6 +781,8 @@ fn handle_directory_rename(
     cfg: &BabbageConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    stop: &Arc<AtomicBool>,
+    helpers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
     let old_paths = metadata.write().rename_prefix(old_path, new_path);
 
@@ -665,16 +793,20 @@ fn handle_directory_rename(
     let cfg_clone = cfg.clone();
     let metadata = Arc::clone(metadata);
     let content_index = Arc::clone(content_index);
+    let stop = Arc::clone(stop);
 
     // A large directory move can take a while; re-index it off the watcher
     // thread so event draining is not blocked.
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         // Move each document to its new path using the text already stored
         // in the index. File identity is not the path, so a rename must not
         // re-run extraction (OCR, PDF parsing) for content we already have.
         let mut moved: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         if let Some(c_index) = content_index.read().as_ref() {
             for old in &old_paths {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let Ok(rel) = old.strip_prefix(&old_root) else {
                     let _ = c_index.remove(old);
                     continue;
@@ -699,6 +831,10 @@ fn handle_directory_rename(
             let _ = c_index.commit();
         }
 
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+
         // Repair walk: picks up entries the index did not know about (new
         // files moved in, or documents stored without their text).
         let entries = walk_directories(
@@ -709,6 +845,9 @@ fn handle_directory_rename(
         let mut pending_commits = 0usize;
 
         for entry in entries {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             if moved.contains(&entry.path) {
                 continue;
             }
@@ -779,10 +918,13 @@ fn handle_directory_rename(
             }
         }
 
-        if let Some(c_index) = content_index.read().as_ref() {
+        if !stop.load(Ordering::SeqCst)
+            && let Some(c_index) = content_index.read().as_ref()
+        {
             let _ = c_index.commit();
         }
     });
+    track_helper(helpers, handle);
 }
 
 fn handle_file_upsert(
@@ -905,7 +1047,7 @@ fn handle_file_upsert(
     }
 }
 
-/// Removes a path from metadata and the content index.
+/// Removes a path from metadata, content index, and in-memory semantic/visual stores.
 ///
 /// When the path was a directory, every indexed descendant is removed as well,
 /// since the filesystem no longer reports individual removals for all children.
@@ -913,17 +1055,23 @@ fn handle_path_remove(
     path: &Path,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    unit_store: &Arc<RwLock<UnitStore>>,
+    visual_store: &Arc<RwLock<VisualStore>>,
 ) {
-    let was_dir = metadata
-        .read()
-        .get(path)
-        .map(|entry| entry.is_dir)
-        .unwrap_or(false);
+    let existing = metadata.read().get(path);
+    let was_dir = existing.as_ref().map(|entry| entry.is_dir).unwrap_or(false);
 
     if !was_dir {
+        let node_id = existing.map(|entry| entry.id).unwrap_or(0);
         metadata.write().remove(path);
         if let Some(c_index) = content_index.read().as_ref() {
             let _ = c_index.remove(path);
+        }
+        if node_id > 0 {
+            let mut ids = HashSet::with_capacity(1);
+            ids.insert(node_id);
+            unit_store.write().remove_units_for_nodes(&ids);
+            visual_store.write().remove_node(node_id);
         }
         return;
     }
@@ -933,9 +1081,24 @@ fn handle_path_remove(
     // entry, and the removal is one compaction instead of one per file.
     let mut doomed = metadata.read().descendant_paths(path);
     doomed.push(path.to_path_buf());
+    let doomed_ids: HashSet<u64> = {
+        let store = metadata.read();
+        doomed
+            .iter()
+            .filter_map(|p| store.get(p).map(|e| e.id))
+            .filter(|&id| id > 0)
+            .collect()
+    };
     metadata.write().remove_many(&doomed);
     if let Some(c_index) = content_index.read().as_ref() {
         let _ = c_index.remove_many(&doomed);
+    }
+    if !doomed_ids.is_empty() {
+        unit_store.write().remove_units_for_nodes(&doomed_ids);
+        let mut vs = visual_store.write();
+        for id in &doomed_ids {
+            vs.remove_node(*id);
+        }
     }
 }
 
@@ -969,6 +1132,22 @@ mod tests {
         Arc::new(RwLock::new(None))
     }
 
+    fn no_units() -> Arc<RwLock<UnitStore>> {
+        Arc::new(RwLock::new(UnitStore::new(256)))
+    }
+
+    fn no_visuals() -> Arc<RwLock<VisualStore>> {
+        Arc::new(RwLock::new(VisualStore::default()))
+    }
+
+    fn no_stop() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    fn no_helpers() -> Arc<Mutex<Vec<thread::JoinHandle<()>>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
     fn event(kind: EventKind, paths: &[&Path]) -> Event {
         let mut event = Event::new(kind);
         for path in paths {
@@ -990,7 +1169,19 @@ mod tests {
             fingerprint: None,
         };
         let mut queue = PendingUpserts::default();
-        apply_settled(path, pending, now, cfg, metadata, content_index, &mut queue);
+        let units = no_units();
+        let visuals = no_visuals();
+        apply_settled(
+            path,
+            pending,
+            now,
+            cfg,
+            metadata,
+            content_index,
+            &units,
+            &visuals,
+            &mut queue,
+        );
         assert!(queue.len() == 0, "old files settle immediately");
     }
 
@@ -1021,6 +1212,10 @@ mod tests {
         };
         let metadata = store(&dir);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
+        let helpers = no_helpers();
         let mut queue = PendingUpserts::default();
 
         let now = Instant::now();
@@ -1029,6 +1224,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             now,
         );
@@ -1049,6 +1248,8 @@ mod tests {
         };
         let metadata = store(&dir);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
         let now = Instant::now();
         let mut queue = PendingUpserts::default();
 
@@ -1063,6 +1264,8 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
             &mut queue,
         );
         assert_eq!(queue.len(), 1, "fresh file must be observed again");
@@ -1076,6 +1279,8 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
             &mut queue,
         );
         assert_eq!(queue.len(), 0, "stable file should stop retrying");
@@ -1095,6 +1300,10 @@ mod tests {
         };
         let metadata = store(&dir);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
+        let helpers = no_helpers();
 
         handle_file_upsert(&old, &metadata, &content_index);
         assert!(metadata.read().get(&old).is_some());
@@ -1109,6 +1318,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             Instant::now(),
         );
@@ -1122,6 +1335,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             Instant::now(),
         );
@@ -1141,6 +1358,10 @@ mod tests {
         };
         let metadata = store(&dir);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
+        let helpers = no_helpers();
         handle_file_upsert(&file, &metadata, &content_index);
         std::fs::remove_file(&file).unwrap();
 
@@ -1150,6 +1371,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             Instant::now(),
         );
@@ -1173,6 +1398,10 @@ mod tests {
         let cfg = BabbageConfig::default();
         let metadata = store(&tmp);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
+        let helpers = no_helpers();
         let mut queue = PendingUpserts::default();
         let now = Instant::now();
 
@@ -1181,6 +1410,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             now,
         );
@@ -1192,6 +1425,10 @@ mod tests {
             &cfg,
             &metadata,
             &content_index,
+            &units,
+            &visuals,
+            &stop,
+            &helpers,
             &mut queue,
             now,
         );
@@ -1212,11 +1449,21 @@ mod tests {
         };
         let metadata = store(&dir);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
         handle_file_upsert(&ghost, &metadata, &content_index);
         std::fs::remove_file(&ghost).unwrap();
 
-        let changed =
-            rescan_watched_dirs(std::slice::from_ref(&dir), &cfg, &metadata, &content_index);
+        let changed = rescan_watched_dirs(
+            std::slice::from_ref(&dir),
+            &cfg,
+            &metadata,
+            &content_index,
+            &units,
+            &visuals,
+            &stop,
+        );
         assert!(changed >= 2);
         assert!(metadata.read().get(&live).is_some());
         assert!(
@@ -1249,14 +1496,31 @@ mod tests {
         };
         let metadata = store(&data);
         let content_index = no_content();
+        let units = no_units();
+        let visuals = no_visuals();
+        let stop = no_stop();
 
-        let first =
-            rescan_watched_dirs(std::slice::from_ref(&root), &cfg, &metadata, &content_index);
+        let first = rescan_watched_dirs(
+            std::slice::from_ref(&root),
+            &cfg,
+            &metadata,
+            &content_index,
+            &units,
+            &visuals,
+            &stop,
+        );
         assert!(first > 0, "the first rescan must pick up the new tree");
         let entries = metadata.read().len();
 
-        let second =
-            rescan_watched_dirs(std::slice::from_ref(&root), &cfg, &metadata, &content_index);
+        let second = rescan_watched_dirs(
+            std::slice::from_ref(&root),
+            &cfg,
+            &metadata,
+            &content_index,
+            &units,
+            &visuals,
+            &stop,
+        );
         assert_eq!(second, 0, "an unchanged tree must not be re-indexed");
         assert_eq!(metadata.read().len(), entries);
     }

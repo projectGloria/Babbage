@@ -368,8 +368,10 @@ pub async fn legacy_search(
 
 #[tauri::command]
 pub async fn get_indexing_status(state: State<'_, AppState>) -> Result<IndexingStatus, String> {
-    if let Some(daemon) = state.daemon.as_ref() {
-        return daemon.get_status();
+    if let Some(daemon) = state.daemon {
+        return tauri::async_runtime::spawn_blocking(move || daemon.get_status())
+            .await
+            .map_err(|e| format!("Status task failed: {}", e))?;
     }
     Ok(state.indexer.get_status())
 }
@@ -545,11 +547,17 @@ pub async fn set_theme(
 
     let mut config = state.indexer.config.read().clone();
     config.theme = normalized.clone();
-    if let Some(daemon) = state.daemon.as_ref() {
-        daemon.save_config(config.clone())?;
-    } else {
-        config.save()?;
-    }
+    let daemon = state.daemon;
+    let config_to_save = config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(daemon) = daemon {
+            daemon.save_config(config_to_save)
+        } else {
+            config_to_save.save()
+        }
+    })
+    .await
+    .map_err(|e| format!("Set theme task failed: {}", e))??;
     *state.indexer.config.write() = config;
 
     // The tray watcher in `lib.rs` picks up the new theme on its next tick.
@@ -559,27 +567,103 @@ pub async fn set_theme(
     Ok(())
 }
 
+/// True when `path` begins with a URI scheme (e.g. `http:`, `https:`, `file:`,
+/// `ms-msdt:`). Windows single-letter drive prefixes (`C:\...`) are allowed.
+fn has_uri_scheme(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.contains("://") {
+        return true;
+    }
+    if let Some(colon) = trimmed.find(':')
+        && colon >= 2
+    {
+        let scheme = &trimmed[..colon];
+        if scheme.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic()
+            } else {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+            }
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that a UI-supplied path is allowed to be read, previewed,
+/// thumbnailed, or opened: it must not be a URI scheme, must not point to (or
+/// symlink to) a sensitive credential/secret location, and must either be
+/// present in the index or canonically inside one of the configured
+/// `watched_dirs`.
+fn ensure_allowed_ui_path(
+    indexer: &crate::indexer::IndexerManager,
+    path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid path".to_string());
+    }
+    if has_uri_scheme(trimmed) {
+        return Err("URI schemes are not allowed".to_string());
+    }
+    if !crate::agent::agent_read_allowed(&[], &[], trimmed) {
+        return Err("Access to sensitive path is denied".to_string());
+    }
+
+    let candidate = Path::new(trimmed);
+    let allowed = if indexer.metadata.read().get(candidate).is_some() {
+        true
+    } else {
+        let roots: Vec<String> = indexer
+            .config
+            .read()
+            .watched_dirs
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        !roots.is_empty() && crate::agent::agent_path_allowed(&roots, trimmed)
+    };
+
+    if !allowed {
+        return Err("Path is outside indexed and watched directories".to_string());
+    }
+
+    Ok(PathBuf::from(trimmed))
+}
+
 #[tauri::command]
 pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let indexer = std::sync::Arc::clone(&state.indexer);
     tauri::async_runtime::spawn_blocking(move || {
-        indexer.metadata.read().record_open(Path::new(&path));
-        open::that(&path).map_err(|e| format!("Failed to open file: {}", e))
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
+        if !validated.exists() {
+            return Err("File does not exist".to_string());
+        }
+        indexer.metadata.read().record_open(&validated);
+        open::that(&validated).map_err(|e| format!("Failed to open file: {}", e))
     })
     .await
     .map_err(|e| format!("Open file task failed: {}", e))?
 }
 
 #[tauri::command]
-pub async fn open_folder(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    let target_dir = if p.is_dir() {
-        p
-    } else {
-        p.parent().unwrap_or(p)
-    };
-
-    open::that(target_dir).map_err(|e| format!("Failed to open folder: {}", e))
+pub async fn open_folder(path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let indexer = std::sync::Arc::clone(&state.indexer);
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
+        if !validated.exists() {
+            return Err("Path does not exist".to_string());
+        }
+        let target_dir = if validated.is_dir() {
+            validated.as_path()
+        } else {
+            validated.parent().unwrap_or(validated.as_path())
+        };
+        open::that(target_dir).map_err(|e| format!("Failed to open folder: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Open folder task failed: {}", e))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +692,7 @@ pub async fn get_file_preview(
     // Metadata, image decoding and document extraction are all blocking work;
     // keep them off the async runtime.
     tauri::async_runtime::spawn_blocking(move || {
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
         // Already-indexed text comes from the content index, so opening a
         // preview of a PDF or scanned document no longer re-runs the parser
         // or OCR (and no longer competes with the crawl for a slot).
@@ -615,8 +700,8 @@ pub async fn get_file_preview(
             .content_index
             .read()
             .as_ref()
-            .and_then(|index| index.get_stored_text(Path::new(&path)));
-        build_file_preview_with(&path, stored)
+            .and_then(|index| index.get_stored_text(&validated));
+        build_file_preview_with(&validated.to_string_lossy(), stored)
     })
         .await
         .map_err(|e| format!("Preview task failed: {}", e))?
@@ -792,10 +877,14 @@ fn generate_thumbnail(path: &str) -> Result<String, String> {
 /// raster formats supported by the decoder are accepted; anything else returns
 /// `"not an image"`.
 #[tauri::command]
-pub async fn get_thumbnail(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || generate_thumbnail(&path))
-        .await
-        .map_err(|e| format!("Thumbnail task failed: {}", e))?
+pub async fn get_thumbnail(path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let indexer = std::sync::Arc::clone(&state.indexer);
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
+        generate_thumbnail(&validated.to_string_lossy())
+    })
+    .await
+    .map_err(|e| format!("Thumbnail task failed: {}", e))?
 }
 
 /// Reports whether tesseract and its language data are usable.
@@ -992,8 +1081,10 @@ pub async fn execute_command(
 
     match cmd.as_str() {
         "reindex" => {
-            if let Some(daemon) = state.daemon.as_ref() {
-                daemon.rescan()?;
+            if let Some(daemon) = state.daemon {
+                tauri::async_runtime::spawn_blocking(move || daemon.rescan())
+                    .await
+                    .map_err(|e| format!("Reindex task failed: {}", e))??;
             } else {
                 state.indexer.start_indexing();
             }
@@ -1020,14 +1111,24 @@ pub async fn execute_command(
         "model" => {
             let units_count = state.indexer.unit_store.read().len();
             let cfg = state.indexer.config.read().clone();
+            let model = crate::embed::ModelRegistry::global();
             let status = if cfg.semantic_enabled {
                 "enabled"
             } else {
                 "disabled"
             };
+            let fallback_note = match &model.fallback_reason {
+                Some(reason) => format!(", fallback: {reason}"),
+                None => String::new(),
+            };
             let msg = format!(
-                "Active Model: {} (static int8 table, 256-dim, ~5µs/query, offline)\nStatus: {}\nLoaded Units: {}",
-                cfg.semantic_model, status, units_count
+                "Active Model: {} (provider: {}, {}-dim, offline{})\nStatus: {}\nLoaded Units: {}",
+                model.model_id,
+                model.provider_name(),
+                model.dim,
+                fallback_note,
+                status,
+                units_count
             );
             Ok(CommandOutput {
                 success: true,
@@ -1058,10 +1159,14 @@ pub async fn execute_command(
 }
 
 #[tauri::command]
-pub async fn read_file_content(path: String) -> Result<String, String> {
+pub async fn read_file_content(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let indexer = std::sync::Arc::clone(&state.indexer);
     tauri::async_runtime::spawn_blocking(move || {
-        let p = Path::new(&path);
-        crate::indexer::content::read_text_content(p, 256_000)
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
+        crate::indexer::content::read_text_content(&validated, 256_000)
             .ok_or_else(|| "Could not read text content from file".to_string())
     })
     .await
@@ -1070,32 +1175,91 @@ pub async fn read_file_content(path: String) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn get_config(state: State<'_, AppState>) -> Result<BabbageConfig, String> {
-    if let Some(daemon) = state.daemon.as_ref() {
-        return daemon.get_config();
+    if let Some(daemon) = state.daemon {
+        return tauri::async_runtime::spawn_blocking(move || daemon.get_config())
+            .await
+            .map_err(|e| format!("Get config task failed: {}", e))?;
     }
     Ok(state.indexer.config.read().clone())
 }
 
-#[tauri::command]
-pub async fn save_config(config: BabbageConfig, state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    if let Some(daemon) = state.daemon.as_ref() {
-        daemon.save_config(config.clone())?;
-        *state.indexer.config.write() = config.clone();
-    } else {
-        state.indexer.apply_config(config.clone())?;
+/// Safely updates the global shortcut registration: parses the new shortcut
+/// before unregistering, and restores the previous shortcut if registration
+/// fails.
+fn update_global_shortcut(
+    app: &AppHandle,
+    new_app_mode: &str,
+    new_shortcut: &str,
+    prev_app_mode: &str,
+    prev_shortcut: &str,
+) -> Result<(), String> {
+    if new_app_mode != "launcher" {
+        let _ = app.global_shortcut().unregister_all();
+        return Ok(());
     }
+    let parsed = Shortcut::from_str(new_shortcut)
+        .map_err(|e| format!("Invalid global shortcut '{}': {}", new_shortcut, e))?;
+    let _ = app.global_shortcut().unregister_all();
+    if let Err(e) = app.global_shortcut().register(parsed) {
+        if prev_app_mode == "launcher"
+            && let Ok(prev) = Shortcut::from_str(prev_shortcut)
+        {
+            let _ = app.global_shortcut().register(prev);
+        }
+        return Err(format!(
+            "Could not register global shortcut '{}': {}",
+            new_shortcut, e
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_config(
+    mut config: BabbageConfig,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let existing = state.indexer.config.read().clone();
+    // External extractors are configured in `config.json`, not from the UI.
+    // Preserving the existing list prevents silent command injection via IPC.
+    config.extractors = existing.extractors.clone();
+
+    // Validate the shortcut up front so an unparseable shortcut fails cleanly
+    // before persisting config or unregistering the active shortcut.
+    if config.app_mode == "launcher" {
+        Shortcut::from_str(&config.shortcut)
+            .map_err(|e| format!("Invalid global shortcut '{}': {}", config.shortcut, e))?;
+    }
+
+    let daemon = state.daemon;
+    let indexer = std::sync::Arc::clone(&state.indexer);
+    let config_to_apply = config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(daemon) = daemon {
+            daemon.save_config(config_to_apply.clone())?;
+            *indexer.config.write() = config_to_apply;
+            Ok(())
+        } else {
+            indexer.apply_config(config_to_apply)
+        }
+    })
+    .await
+    .map_err(|e| format!("Save config task failed: {}", e))??;
+
     // Apply window-mode changes to the live window, then re-register the
     // global shortcut so a newly chosen key works without a restart. App mode
     // has no summon shortcut: the window is already in the taskbar.
     if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
         crate::main_window::apply_mode(&window, &config.app_mode);
     }
-    let _ = app.global_shortcut().unregister_all();
-    if config.app_mode == "launcher"
-        && let Ok(sc) = Shortcut::from_str(&config.shortcut)
-    {
-        let _ = app.global_shortcut().register(sc);
-    }
+    update_global_shortcut(
+        &app,
+        &config.app_mode,
+        &config.shortcut,
+        &existing.app_mode,
+        &existing.shortcut,
+    )?;
     Ok(())
 }
 
@@ -1128,11 +1292,17 @@ pub async fn run_setup_again(state: State<'_, AppState>) -> Result<(), String> {
     let mut config = state.indexer.config.read().clone();
     config.is_setup_complete = false;
     config.first_scan_done = false;
-    if let Some(daemon) = state.daemon.as_ref() {
-        daemon.save_config(config.clone())?;
-    } else {
-        config.save()?;
-    }
+    let daemon = state.daemon;
+    let config_to_save = config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(daemon) = daemon {
+            daemon.save_config(config_to_save)
+        } else {
+            config_to_save.save()
+        }
+    })
+    .await
+    .map_err(|e| format!("Run setup again task failed: {}", e))??;
     *state.indexer.config.write() = config;
     Ok(())
 }
@@ -1148,6 +1318,8 @@ pub async fn complete_setup(
     app: AppHandle,
 ) -> Result<(), String> {
     let mut config = BabbageConfig::load();
+    let prev_app_mode = config.app_mode.clone();
+    let prev_shortcut = config.shortcut.clone();
     config.watched_dirs = watched_dirs.into_iter().map(PathBuf::from).collect();
     config.excluded_dirs = excluded_dirs;
     if let Some(sc) = shortcut
@@ -1165,6 +1337,10 @@ pub async fn complete_setup(
     {
         config.app_mode = mode;
     }
+    if config.app_mode == "launcher" {
+        Shortcut::from_str(&config.shortcut)
+            .map_err(|e| format!("Invalid global shortcut '{}': {}", config.shortcut, e))?;
+    }
     config.is_setup_complete = true;
     config.first_scan_done = false;
     config.save()?;
@@ -1177,10 +1353,12 @@ pub async fn complete_setup(
     crate::ocr::set_engine(&config.ocr_engine);
     crate::indexer::extract::set_external_extractors(config.extractors.clone());
     *state.indexer.config.write() = config.clone();
-    if let Some(daemon) = state.daemon.as_ref() {
+    if let Some(daemon) = state.daemon {
         // In daemon mode this window cannot write the stores; ask the daemon
         // (which owns them) to rescan instead.
-        daemon.rescan()?;
+        tauri::async_runtime::spawn_blocking(move || daemon.rescan())
+            .await
+            .map_err(|e| format!("Rescan task failed: {}", e))??;
     } else {
         state.indexer.start_indexing();
     }
@@ -1188,12 +1366,13 @@ pub async fn complete_setup(
     // The wizard keeps the window in taskbar mode while it indexes. The
     // frontend applies the chosen mode in `apply_window_mode` when setup
     // closes; here we only register the global shortcut in launcher mode.
-    let _ = app.global_shortcut().unregister_all();
-    if config.app_mode == "launcher"
-        && let Ok(sc) = Shortcut::from_str(&config.shortcut)
-    {
-        let _ = app.global_shortcut().register(sc);
-    }
+    update_global_shortcut(
+        &app,
+        &config.app_mode,
+        &config.shortcut,
+        &prev_app_mode,
+        &prev_shortcut,
+    )?;
 
     Ok(())
 }
@@ -1337,8 +1516,22 @@ pub fn toggle_pin_for(
 
 #[tauri::command]
 pub async fn toggle_pin(path: String, state: State<'_, AppState>) -> Result<bool, String> {
-    if let Some(daemon) = state.daemon.as_ref() {
-        return daemon.toggle_pin(path);
+    if let Some(daemon) = state.daemon {
+        let path_for_daemon = path.clone();
+        let pinned = tauri::async_runtime::spawn_blocking(move || daemon.toggle_pin(path_for_daemon))
+            .await
+            .map_err(|e| format!("Toggle pin task failed: {}", e))??;
+        // Keep the GUI's in-memory config snapshot in sync with the daemon so
+        // later config writes (`set_theme`, `run_setup_again`) never erase pins.
+        let mut cfg = state.indexer.config.write();
+        if pinned {
+            if !cfg.pins.iter().any(|p| p == &path) {
+                cfg.pins.push(path);
+            }
+        } else {
+            cfg.pins.retain(|p| p != &path);
+        }
+        return Ok(pinned);
     }
     toggle_pin_for(&state.indexer, path)
 }
@@ -1453,9 +1646,12 @@ pub async fn validate_directory(path: String) -> Result<String, String> {
         .map_err(|e| format!("Could not resolve {}: {}", candidate.display(), e))?
         .to_string_lossy()
         .to_string();
-    // Windows canonicalize() returns an extended-length path (\\?\C:\...);
-    // every other command and the UI expect the plain form.
-    if let Some(stripped) = canonical.strip_prefix("\\\\?\\") {
+    // Windows canonicalize() returns an extended-length path (\\?\C:\... or
+    // \\?\UNC\server\share\...); every other command and the UI expect the
+    // plain form.
+    if let Some(stripped) = canonical.strip_prefix("\\\\?\\UNC\\") {
+        canonical = format!("\\\\{}", stripped);
+    } else if let Some(stripped) = canonical.strip_prefix("\\\\?\\") {
         canonical = stripped.to_string();
     }
     Ok(canonical)
@@ -1742,8 +1938,10 @@ pub async fn run_doctor(state: State<'_, AppState>) -> Result<crate::doctor::Doc
 
 #[tauri::command]
 pub async fn reembed_all(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(daemon) = state.daemon.as_ref() {
-        return daemon.reembed_all();
+    if let Some(daemon) = state.daemon {
+        return tauri::async_runtime::spawn_blocking(move || daemon.reembed_all())
+            .await
+            .map_err(|e| format!("Re-embed task failed: {}", e))?;
     }
     let indexer = std::sync::Arc::clone(&state.indexer);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1898,10 +2096,15 @@ pub async fn get_file_details(path: String) -> Result<FileDetails, String> {
 /// platform. Previews are 240px JPEGs (a few KB), which keeps the payload
 /// small for the visible cards.
 #[tauri::command]
-pub async fn get_thumbnail_data(path: String) -> Result<String, String> {
+pub async fn get_thumbnail_data(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     use base64::Engine;
+    let indexer = std::sync::Arc::clone(&state.indexer);
     tauri::async_runtime::spawn_blocking(move || {
-        let thumb = generate_thumbnail(&path)?;
+        let validated = ensure_allowed_ui_path(&indexer, &path)?;
+        let thumb = generate_thumbnail(&validated.to_string_lossy())?;
         let bytes = std::fs::read(&thumb)
             .map_err(|e| format!("Failed to read thumbnail: {}", e))?;
         Ok(format!(

@@ -181,10 +181,6 @@ fn start_phash_backfill(
         }
         let _reset = ResetOnExit;
 
-        let Some(db) = metadata.read().db() else {
-            return;
-        };
-
         loop {
             // Never compete with a crawl or an interactive query.
             while crawl_running.load(Ordering::Relaxed) {
@@ -193,6 +189,12 @@ fn start_phash_backfill(
             while query_in_flight.load(Ordering::Relaxed) {
                 thread::sleep(std::time::Duration::from_millis(100));
             }
+
+            // Re-read the DB handle each iteration so a `run_rebuild()` swap
+            // never leaves the backfill stranded on a stale connection.
+            let Some(db) = metadata.read().db() else {
+                return;
+            };
 
             let paths = match db.image_paths_missing_phash(16) {
                 Ok(paths) => paths,
@@ -654,8 +656,8 @@ impl IndexerManager {
         // component. Counts are throttled to ~10 per second; any change of
         // phase, indexing or paused state is always sent.
         {
-            static LAST: Mutex<Option<(Instant, String, bool, bool, bool, bool)>> =
-                Mutex::new(None);
+            type LastEmitState = (Instant, String, bool, bool, bool, bool);
+            static LAST: Mutex<Option<LastEmitState>> = Mutex::new(None);
             let mut last = LAST.lock();
             let state_changed = last.as_ref().is_none_or(
                 |(_, phase, indexing, paused, embedding, semantic_ready)| {
@@ -920,10 +922,43 @@ impl IndexerManager {
             // this crawl. Their pending flag is cleared once extraction ran.
             let mut pending_images: HashSet<PathBuf> = HashSet::new();
 
-            // Begin SQLite transaction for batched writes (100x faster than per-file commits)
-            if let Some(db) = metadata.read().db() {
-                let _ = db.begin_transaction();
+            // Begin SQLite transaction for batched writes (100x faster than per-file commits).
+            // RAII guard ensures an unwind/panic rolls back cleanly instead of
+            // leaving an open transaction on the shared connection.
+            struct TxGuard {
+                db: Option<Arc<MetadataDb>>,
+                committed: bool,
             }
+            impl TxGuard {
+                fn begin(db: Option<Arc<MetadataDb>>) -> Self {
+                    if let Some(ref db) = db {
+                        let _ = db.begin_transaction();
+                    }
+                    Self {
+                        db,
+                        committed: false,
+                    }
+                }
+                fn commit(&mut self) {
+                    if let Some(ref db) = self.db {
+                        let _ = db.commit_transaction();
+                        // Keep the WAL from growing across crawls. PASSIVE never
+                        // blocks readers/writers, so this is safe on the crawl thread.
+                        db.checkpoint_passive();
+                    }
+                    self.committed = true;
+                }
+            }
+            impl Drop for TxGuard {
+                fn drop(&mut self) {
+                    if !self.committed
+                        && let Some(ref db) = self.db
+                    {
+                        let _ = db.rollback_transaction();
+                    }
+                }
+            }
+            let mut tx_guard = TxGuard::begin(metadata.read().db());
 
             // Phase 1: Collect all entries (jwalk is already parallel internally).
             let all_entries = walk_directories(&watched_dirs, &excluded_dirs, include_ignored);
@@ -1389,6 +1424,7 @@ impl IndexerManager {
                 if keep_trying {
                     metadata.write().set_content_pending(path);
                 } else {
+                    metadata.write().clear_content_pending(path);
                     given_up += 1;
                 }
             }
@@ -1405,12 +1441,7 @@ impl IndexerManager {
             }
 
             // Commit the SQLite transaction (batched writes)
-            if let Some(db) = metadata.read().db() {
-                let _ = db.commit_transaction();
-                // Keep the WAL from growing across crawls. PASSIVE never
-                // blocks readers/writers, so this is safe on the crawl thread.
-                db.checkpoint_passive();
-            }
+            tx_guard.commit();
 
             // A configured root that cannot be read (unplugged external drive,
             // unmounted network share) is not "everything was deleted": keep
@@ -1604,6 +1635,8 @@ impl IndexerManager {
                 watched_dirs,
                 metadata.clone(),
                 content_index.clone(),
+                Arc::clone(&unit_store),
+                Arc::clone(&visual_store),
                 config_arc.clone(),
                 Arc::clone(&watcher_ok),
             );
@@ -1755,7 +1788,7 @@ impl IndexerManager {
             let _ = db.reset_visual_index();
             let _ = db.clear();
         }
-        *self.metadata.write() = MetadataStore::new();
+        *self.metadata.write() = MetadataStore::new_in_dir(&self.data_dir);
         self.unit_store.write().clear();
         self.visual_store.write().clear();
 
@@ -2227,7 +2260,6 @@ impl IndexerManager {
 
         config.save()?;
         *self.config.write() = config.clone();
-        crate::util::priority::apply(config.crawl_mode);
         crate::indexer::extract::image::set_ocr_max_image_bytes(config.ocr_max_image_bytes);
         crate::indexer::extract::set_content_caps(config.content_max_file_size_mb, config.content_max_text_bytes);
         crate::embed::set_max_semantic_units(config.content_max_semantic_units);

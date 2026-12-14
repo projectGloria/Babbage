@@ -90,16 +90,34 @@ impl DirectoryTrie {
                 let rest = trimmed
                     .trim_start_matches('~')
                     .trim_start_matches(['/', '\\']);
-                if rest.is_empty() {
-                    home
-                } else {
-                    home.join(rest)
+                let mut p = home;
+                for part in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    p.push(part);
                 }
+                p
             } else {
                 PathBuf::from(trimmed)
             }
         } else {
-            PathBuf::from(trimmed)
+            #[cfg(windows)]
+            {
+                let normalized = trimmed.replace('/', "\\");
+                let clean = normalized.trim_end_matches('\\');
+                if clean.is_empty() {
+                    PathBuf::from(normalized)
+                } else {
+                    PathBuf::from(clean)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let clean = trimmed.trim_end_matches('/');
+                if clean.is_empty() {
+                    PathBuf::from(trimmed)
+                } else {
+                    PathBuf::from(clean)
+                }
+            }
         };
 
         if let Some(&idx) = path_index.get(&expanded_path)
@@ -112,7 +130,14 @@ impl DirectoryTrie {
         }
 
         // Try matching path suffix / relative path only when the target contains '/'.
-        let target_norm = trimmed.replace('\\', "/").to_lowercase();
+        let target_norm = if trimmed.starts_with('~') {
+            expanded_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase()
+        } else {
+            trimmed.replace('\\', "/").to_lowercase()
+        };
         let target_clean = target_norm.trim_end_matches('/');
 
         if target_clean.contains('/') {
@@ -145,6 +170,9 @@ impl DirectoryTrie {
             } else if path_matches.len() > 1 {
                 return TrieMatchResult::Ambiguous(path_matches);
             }
+            // Explicit subpath had 0 matches: do not fall back to matching
+            // only the basename across unrelated directories.
+            return TrieMatchResult::None;
         }
 
         // 2. Trie match on directory name: exact > prefix > fuzzy
@@ -550,5 +578,42 @@ mod tests {
             "new generation must re-compute"
         );
         assert_eq!(*stale, *fresh, "same data either way");
+    }
+
+    #[test]
+    fn resolve_missing_subpath_does_not_fall_back_to_basename() {
+        let (entries, index) = sample();
+        let t = trie(&entries, &index);
+        // `babbage` exists under `projects/babbage`, NOT under `other/babbage`.
+        assert!(matches!(
+            t.resolve("other/babbage", &entries, &index),
+            TrieMatchResult::None
+        ));
+        assert!(matches!(
+            t.resolve("projects/nonexistent", &entries, &index),
+            TrieMatchResult::None
+        ));
+    }
+
+    #[test]
+    fn resolve_tilde_nested_subpath_normalizes_platform_separators() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let proj = home.join("Projects");
+        let sub = proj.join("Babbage");
+        let entries_spec = [
+            (home.to_string_lossy().into_owned(), true),
+            (proj.to_string_lossy().into_owned(), true),
+            (sub.to_string_lossy().into_owned(), true),
+        ];
+        let refs: Vec<(&str, bool)> = entries_spec
+            .iter()
+            .map(|(p, d)| (p.as_str(), *d))
+            .collect();
+        let (entries, index) = fixture(&refs);
+        let t = trie(&entries, &index);
+        assert_eq!(dir_of(&t.resolve("~/Projects/Babbage", &entries, &index)), Some(2));
+        assert_eq!(dir_of(&t.resolve("~/projects/babbage/", &entries, &index)), Some(2));
     }
 }

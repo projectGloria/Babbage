@@ -168,7 +168,10 @@ impl EmbeddingQueue {
                             .unwrap_or_default();
                         let ext = path.extension().and_then(|e| e.to_str());
 
-                        if !is_indexable_extension(ext) && !is_indexable_file_name(&filename) {
+                        if !is_indexable_extension(ext)
+                            && !is_indexable_file_name(&filename)
+                            && !crate::indexer::extract::external::handles(&path)
+                        {
                             let _ = db.update_node_indexed_gen(node_id, 1, None);
                             continue;
                         }
@@ -182,7 +185,10 @@ impl EmbeddingQueue {
                             continue;
                         }
 
-                        let content = match read_text_content(&path, 1_048_576) {
+                        let content = match read_text_content(
+                            &path,
+                            crate::indexer::extract::content_max_text_bytes() as u64,
+                        ) {
                             Some(c) => c,
                             None => {
                                 let _ = db.update_node_indexed_gen(node_id, 1, None);

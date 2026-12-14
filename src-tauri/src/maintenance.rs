@@ -209,6 +209,17 @@ pub struct ResetScope {
     pub remove_packs: bool,
 }
 
+/// Live runtime lock and IPC files that belong to the running process (or
+/// daemon) and must never be unlinked during a reset.
+const LIVE_RUNTIME_FILES: &[&str] = &[
+    "babbage-gui.lock",
+    "babbage.lock",
+    "babbage-daemon.lock",
+    "babbage.sock",
+    "daemon.sock",
+    "daemon.token",
+];
+
 /// Clears user state, keeping the data directory itself.
 ///
 /// Runs in the fresh process before any store is opened (see
@@ -224,6 +235,12 @@ pub fn apply_reset(config_dir: &Path, scope: ResetScope) -> Result<(), String> {
 
         // The marker that brought us here is consumed by the caller.
         if name_str.starts_with(".reset-requested") || name_str.starts_with(".rebuild-requested") {
+            continue;
+        }
+        // Keep live single-instance locks and daemon IPC files so Windows does
+        // not fail with a sharing violation and Unix does not unlink the active
+        // lock inode.
+        if LIVE_RUNTIME_FILES.contains(&name_str.as_ref()) {
             continue;
         }
         if !scope.remove_packs && PACK_DIRS.contains(&name_str.as_ref()) {
@@ -318,6 +335,29 @@ mod tests {
         // The caller removes the marker after a successful reset; deleting it
         // here would make a failed reset unrecoverable.
         assert!(dir.join(".reset-requested").exists());
+        assert!(!dir.join("metadata.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_keeps_live_instance_lock() {
+        let dir = temp_dir("reset-lock");
+        std::fs::write(dir.join("babbage-gui.lock"), b"").unwrap();
+        std::fs::write(dir.join("babbage.lock"), b"").unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.join("metadata.db"), b"db").unwrap();
+
+        apply_reset(&dir, ResetScope::default()).unwrap();
+
+        assert!(
+            dir.join("babbage-gui.lock").exists(),
+            "live GUI instance lock must survive reset"
+        );
+        assert!(
+            dir.join("babbage.lock").exists(),
+            "live daemon lock must survive reset"
+        );
+        assert!(!dir.join("config.json").exists());
         assert!(!dir.join("metadata.db").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

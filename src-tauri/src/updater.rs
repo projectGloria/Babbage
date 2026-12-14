@@ -257,6 +257,46 @@ pub fn download_update(_asset_url: &str, _asset_name: &str) -> Result<UpdateStat
 }
 
 #[allow(dead_code)]
+fn sanitize_asset_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(format!("Invalid update asset name: {raw}"));
+    }
+    let path = std::path::Path::new(trimmed);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Ok(name.to_string_lossy().to_string()),
+        _ => Err(format!("Invalid update asset name: {raw}")),
+    }
+}
+
+#[allow(dead_code)]
+fn validate_github_asset_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Update URL must use HTTPS".to_string())?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    );
+    if !allowed {
+        return Err(format!("Update URL host '{host}' is not an allowed GitHub host"));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn download_update_internal(asset_url: &str, asset_name: &str) -> Result<UpdateStatus, String> {
     if is_portable_install() {
         return Err(
@@ -266,6 +306,9 @@ fn download_update_internal(asset_url: &str, asset_name: &str) -> Result<UpdateS
                 .to_string(),
         );
     }
+
+    validate_github_asset_url(asset_url)?;
+    let safe_asset_name = sanitize_asset_name(asset_name)?;
 
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Ok(get_status());
@@ -280,8 +323,8 @@ fn download_update_internal(asset_url: &str, asset_name: &str) -> Result<UpdateS
         return Ok(s.clone());
     }
 
-    let final_path = update_dir.join(asset_name);
-    let part_path = update_dir.join(format!("{}.part", asset_name));
+    let final_path = update_dir.join(&safe_asset_name);
+    let part_path = update_dir.join(format!("{}.part", safe_asset_name));
 
     // Reset status
     {
@@ -299,7 +342,7 @@ fn download_update_internal(asset_url: &str, asset_name: &str) -> Result<UpdateS
     }
 
     let url = asset_url.to_string();
-    let asset_name_for_check = asset_name.to_string();
+    let asset_name_for_check = safe_asset_name;
 
     std::thread::Builder::new()
         .name("babbage-updater".to_string())
@@ -359,17 +402,21 @@ fn download_update_internal(asset_url: &str, asset_name: &str) -> Result<UpdateS
                     ));
                 }
 
-                // Verify against the release's published checksum before the
-                // file is ever executable. The workflow already publishes
-                // SHA256SUMS; the updater used to ignore it entirely.
-                if let Some(expected) = expected_sha256(&asset_name_for_check)? {
-                    let actual = sha256_of(&part_path)?;
-                    if actual != expected {
-                        let _ = std::fs::remove_file(&part_path);
-                        return Err(format!(
-                            "Update failed verification: expected {expected}, got {actual}"
-                        ));
-                    }
+                // Require checksum verification against the release's published
+                // SHA256SUMS before the file is ever finalized or executed.
+                let Some(expected) = expected_sha256(&asset_name_for_check)? else {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(
+                        "Update failed verification: no SHA-256 checksum available for this asset"
+                            .to_string(),
+                    );
+                };
+                let actual = sha256_of(&part_path)?;
+                if actual != expected {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(format!(
+                        "Update failed verification: expected {expected}, got {actual}"
+                    ));
                 }
 
                 let _ = std::fs::remove_file(&final_path);

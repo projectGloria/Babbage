@@ -214,6 +214,62 @@ impl<'a> FacetAcc<'a> {
         self.size[size_bucket] += 1;
     }
 
+    fn add_entry(&mut self, entry: &'a FileEntry, now_sec: u64) {
+        let ext_owned;
+        let ext = match entry.extension {
+            Some(ext) if ext.bytes().any(|byte| byte.is_ascii_uppercase()) => {
+                ext_owned = ext.to_ascii_lowercase();
+                ext_owned.as_str()
+            }
+            Some(ext) => ext,
+            None => "",
+        };
+        let (type_index, language) = if entry.is_dir {
+            (0, None)
+        } else {
+            classify_extension(ext)
+        };
+        self.types[type_index] += 1;
+        if let Some(language) = language {
+            self.languages[language] += 1;
+        }
+        if let Some(parent_name) = entry
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            && !parent_name.is_empty()
+        {
+            *self.places.entry(parent_name).or_insert(0) += 1;
+        }
+        let age = now_sec.saturating_sub(entry.modified);
+        let bucket = if age < 86_400 {
+            0
+        } else if age < 7 * 86_400 {
+            1
+        } else if age < 30 * 86_400 {
+            2
+        } else if age < 365 * 86_400 {
+            3
+        } else {
+            4
+        };
+        self.time[bucket] += 1;
+        if age < 7 * 86_400 {
+            self.recent += 1;
+        }
+        let size_bucket = if entry.size < 1_048_576 {
+            0
+        } else if entry.size < 10 * 1_048_576 {
+            1
+        } else if entry.size < 100 * 1_048_576 {
+            2
+        } else {
+            3
+        };
+        self.size[size_bucket] += 1;
+    }
+
     fn merge(mut self, other: Self) -> Self {
         for (left, right) in self.types.iter_mut().zip(other.types) {
             *left += right;
@@ -297,6 +353,32 @@ pub fn compute_facets(results: &[SearchResult], now_sec: u64) -> Facets {
         acc
     };
     accumulator.into_facets(results.len())
+}
+
+fn compute_facets_from_entries(entries: &[FileEntry], indices: &[usize], now_sec: u64) -> Facets {
+    const PARALLEL_THRESHOLD: usize = 20_000;
+
+    let accumulator = if indices.len() >= PARALLEL_THRESHOLD {
+        use rayon::prelude::*;
+        indices
+            .par_iter()
+            .fold(FacetAcc::default, |mut acc, &idx| {
+                if let Some(entry) = entries.get(idx) {
+                    acc.add_entry(entry, now_sec);
+                }
+                acc
+            })
+            .reduce(FacetAcc::default, FacetAcc::merge)
+    } else {
+        let mut acc = FacetAcc::default();
+        for &idx in indices {
+            if let Some(entry) = entries.get(idx) {
+                acc.add_entry(entry, now_sec);
+            }
+        }
+        acc
+    };
+    accumulator.into_facets(indices.len())
 }
 
 /// Version grouping: collapse `resume`, `resume_v2`, `resume_final` into one
@@ -882,10 +964,13 @@ impl SearchDispatcher {
         let entries = metadata.entries_snapshot();
         let needs_trie = query_needs_trie(effective_query);
         let mut trie_opt = needs_trie.then(|| metadata.get_directory_trie());
+        // `DirectoryTrie::resolve` only ever matches directories, while file
+        // lookups go through `metadata.get_index(path)` (O(1), zero clones).
         let path_index: HashMap<PathBuf, usize> = if needs_trie {
             entries
                 .iter()
                 .enumerate()
+                .filter(|(_, e)| e.is_dir)
                 .map(|(i, e)| (e.path.clone(), i))
                 .collect()
         } else {
@@ -941,7 +1026,7 @@ impl SearchDispatcher {
         let pushdown_filters = content_pushdown(&parsed.filters);
 
         // 2. Resolve scopes and filter candidates
-        let candidate_indices: Vec<usize> = if !parsed.scopes.is_empty() {
+        let mut candidate_indices: Vec<usize> = if !parsed.scopes.is_empty() {
             let trie = trie_opt.get_or_insert_with(|| metadata.get_directory_trie());
             let mut included = HashSet::new();
             let mut has_include_scope = false;
@@ -993,6 +1078,78 @@ impl SearchDispatcher {
         } else {
             (0..entries.len()).collect()
         };
+
+        let scope_prefix: Option<String> = {
+            let mut includes = parsed.scopes.iter().filter(|s| s.include);
+            match (includes.next(), includes.next()) {
+                (Some(scope), None) => Some(scope.path.to_string_lossy().to_string()),
+                _ => None,
+            }
+        };
+
+        // 2a. Apply negated `-content:` and `-re:` filters by excluding
+        // matching entries before both exhaustive and ranked tiers.
+        let negated_content: Vec<&str> = parsed
+            .active_filters_dto
+            .iter()
+            .filter(|f| f.negated && f.filter_type == "content" && !f.value.is_empty())
+            .map(|f| f.value.as_str())
+            .collect();
+        let negated_regex: Vec<&str> = parsed
+            .active_filters_dto
+            .iter()
+            .filter(|f| f.negated && f.filter_type == "re" && !f.value.is_empty())
+            .map(|f| f.value.as_str())
+            .collect();
+        if !negated_content.is_empty() || !negated_regex.is_empty() {
+            let mut excluded_by_content: HashSet<usize> = HashSet::new();
+            if let Some(c_index) = content_index {
+                for term in &negated_content {
+                    let outcome = c_index.search_groups_filtered(
+                        &[(FieldKind::Content, *term)],
+                        &[],
+                        EXHAUSTIVE_LIMIT,
+                        scope_prefix.as_deref(),
+                        &pushdown_filters,
+                    );
+                    for cm in outcome.matches {
+                        if let Some(idx) = resolve_index(&cm.path) {
+                            excluded_by_content.insert(idx);
+                        }
+                    }
+                }
+                for pat in &negated_regex {
+                    let outcome = c_index.search_groups_filtered(
+                        &[],
+                        &[*pat],
+                        EXHAUSTIVE_LIMIT,
+                        scope_prefix.as_deref(),
+                        &pushdown_filters,
+                    );
+                    parsed.hints.extend(outcome.hints);
+                    for cm in outcome.matches {
+                        if let Some(idx) = resolve_index(&cm.path) {
+                            excluded_by_content.insert(idx);
+                        }
+                    }
+                }
+            }
+            for pat in &negated_regex {
+                if let Ok(re) = regex::Regex::new(pat) {
+                    for &idx in &candidate_indices {
+                        if let Some(entry) = entries.get(idx)
+                            && (re.is_match(&entry.name)
+                                || re.is_match(&entry.path.to_string_lossy()))
+                        {
+                            excluded_by_content.insert(idx);
+                        }
+                    }
+                }
+            }
+            if !excluded_by_content.is_empty() {
+                candidate_indices.retain(|idx| !excluded_by_content.contains(idx));
+            }
+        }
 
         // Extract positive terms text, split by field scoping (name:/content:/path:)
         // so that field-scoped terms only search their target field. Regex terms
@@ -1178,13 +1335,18 @@ impl SearchDispatcher {
             };
         }
 
+        // Fetch enough candidates per tier to cover `offset + limit` for ranked
+        // pagination (capped to keep memory and latency bounded).
+        let needed = offset.saturating_add(limit);
+        let fetch_cap = needed.saturating_mul(3).clamp(1, 50_000);
+
         // 3. Tier 1: Fuzzy filename search (< 5ms)
         let mut fuzzy_ranks: HashMap<usize, usize> = HashMap::new();
         if !fuzzy_text.is_empty() {
             let mut fuzzy_searcher = FuzzySearcher::new();
             // Search across candidate entries by index (no clone needed)
             let fuzzy_matches =
-                fuzzy_searcher.search(&fuzzy_text, &entries, &candidate_indices, limit * 3);
+                fuzzy_searcher.search(&fuzzy_text, &entries, &candidate_indices, fetch_cap);
             for (rank, (orig_idx, _score)) in fuzzy_matches.into_iter().enumerate() {
                 fuzzy_ranks.insert(orig_idx, rank + 1);
             }
@@ -1193,13 +1355,6 @@ impl SearchDispatcher {
         // 4. Tier 2: Tantivy BM25 content search (< 50ms)
         // A single include scope is pushed into the Tantivy query as a path
         // prefix, so BM25 never scores documents outside the scope.
-        let scope_prefix: Option<String> = {
-            let mut includes = parsed.scopes.iter().filter(|s| s.include);
-            match (includes.next(), includes.next()) {
-                (Some(scope), None) => Some(scope.path.to_string_lossy().to_string()),
-                _ => None,
-            }
-        };
         let mut bm25_ranks: HashMap<PathBuf, usize> = HashMap::new();
         if (!bm25_groups.is_empty() || !regex_patterns.is_empty())
             && let Some(c_index) = content_index
@@ -1207,7 +1362,7 @@ impl SearchDispatcher {
             let outcome = c_index.search_groups_filtered(
                 &bm25_groups,
                 &regex_patterns,
-                limit * 3,
+                fetch_cap,
                 scope_prefix.as_deref(),
                 &pushdown_filters,
             );
@@ -1236,7 +1391,7 @@ impl SearchDispatcher {
                 &query_vec,
                 store,
                 allowed_node_ids.as_ref(),
-                limit * 3,
+                fetch_cap,
                 Some(model.model_id),
             );
             for (rank, hit) in hits.into_iter().enumerate() {
@@ -1285,7 +1440,7 @@ impl SearchDispatcher {
                 &query_vec,
                 allowed_node_ids.as_ref(),
                 visual_floor,
-                limit * 3,
+                fetch_cap,
             );
             for (rank, (node_id, score)) in hits.into_iter().enumerate() {
                 let orig_idx = match node_to_idx.get(&node_id).copied() {
@@ -1466,7 +1621,7 @@ impl SearchDispatcher {
             // tiers left a shortfall. The lower weight keeps these after
             // exact hits, and raw-text verification has already rejected
             // broad n-gram noise.
-            if candidates.len() < limit
+            if candidates.len() < needed
                 && !search_text.is_empty()
                 && !has_near
                 && let Some(c_index) = content_index
@@ -1475,7 +1630,7 @@ impl SearchDispatcher {
                 for (rank, cm) in c_index
                     .search_folded_filtered(
                         search_text,
-                        limit * 3,
+                        fetch_cap,
                         scope_prefix.as_deref(),
                         &pushdown_filters,
                     )
@@ -1581,8 +1736,83 @@ impl SearchDispatcher {
                 })
         };
 
-        let mut results: Vec<SearchResult> = if browse_mode {
-            candidate_indices
+        // 8. Ordering, grouping & facets.
+        // In browse_mode over large matched sets, select the top window before
+        // constructing SearchResults or running `burst_for_path` / regex-based
+        // `group_versions` so we stay O(N) without per-entry regex/DB work.
+        let window_cap = offset.saturating_add(limit).saturating_mul(4).max(200);
+        let (mut results, total, facets) = if browse_mode && candidate_indices.len() > window_cap {
+            let total = candidate_indices.len();
+            let facets = compute_facets_from_entries(&entries, &candidate_indices, now_sec);
+            let mut windowed = candidate_indices.clone();
+            match sort {
+                SortOrder::Newest => {
+                    windowed.select_nth_unstable_by(window_cap, |&a, &b| {
+                        entries[b]
+                            .modified
+                            .cmp(&entries[a].modified)
+                            .then_with(|| entries[a].path.cmp(&entries[b].path))
+                    });
+                    windowed.truncate(window_cap);
+                }
+                SortOrder::Oldest => {
+                    windowed.select_nth_unstable_by(window_cap, |&a, &b| {
+                        entries[a]
+                            .modified
+                            .cmp(&entries[b].modified)
+                            .then_with(|| entries[a].path.cmp(&entries[b].path))
+                    });
+                    windowed.truncate(window_cap);
+                }
+                SortOrder::Largest => {
+                    windowed.select_nth_unstable_by(window_cap, |&a, &b| {
+                        entries[b]
+                            .size
+                            .cmp(&entries[a].size)
+                            .then_with(|| entries[a].path.cmp(&entries[b].path))
+                    });
+                    windowed.truncate(window_cap);
+                }
+                SortOrder::Name => {
+                    let mut keyed: Vec<(usize, String)> = windowed
+                        .into_iter()
+                        .map(|idx| (idx, entries[idx].name.to_lowercase()))
+                        .collect();
+                    keyed.select_nth_unstable_by(window_cap, |a, b| {
+                        a.1.cmp(&b.1)
+                            .then_with(|| entries[a.0].path.cmp(&entries[b.0].path))
+                    });
+                    keyed.truncate(window_cap);
+                    windowed = keyed.into_iter().map(|(idx, _)| idx).collect();
+                }
+                SortOrder::Best => {
+                    let mut scored: Vec<(usize, f64)> = windowed
+                        .into_iter()
+                        .map(|idx| {
+                            let entry = &entries[idx];
+                            let usage = metadata.get_usage(&entry.path);
+                            let s = finalize_score(
+                                BROWSE_RRF,
+                                max_rrf,
+                                entry,
+                                &entry.path,
+                                &search_text_lower,
+                                now_sec,
+                                usage,
+                            );
+                            (idx, s)
+                        })
+                        .collect();
+                    scored.select_nth_unstable_by(window_cap, |a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| entries[a.0].path.cmp(&entries[b.0].path))
+                    });
+                    scored.truncate(window_cap);
+                    windowed = scored.into_iter().map(|(idx, _)| idx).collect();
+                }
+            }
+            let mut results: Vec<SearchResult> = windowed
                 .iter()
                 .filter_map(|&idx| {
                     let entry = entries.get(idx)?;
@@ -1600,23 +1830,51 @@ impl SearchDispatcher {
                         },
                     )
                 })
-                .collect()
+                .collect();
+            apply_sort(&mut results, sort);
+            group_bursts(&mut results, |result| {
+                metadata.burst_for_path(std::path::Path::new(&result.path))
+            });
+            group_versions(&mut results);
+            (results, total, facets)
         } else {
-            candidates
-                .iter()
-                .filter_map(|(path, cand)| build_result(path, cand))
-                .collect()
+            let mut results: Vec<SearchResult> = if browse_mode {
+                candidate_indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        let entry = entries.get(idx)?;
+                        build_result(
+                            &entry.path,
+                            &MatchCandidate {
+                                entry_idx: idx,
+                                in_fuzzy: true,
+                                in_bm25: false,
+                                in_semantic: false,
+                                in_visual: false,
+                                in_folded: false,
+                                rrf_score: BROWSE_RRF,
+                                best_range: None,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                candidates
+                    .iter()
+                    .filter_map(|(path, cand)| build_result(path, cand))
+                    .collect()
+            };
+
+            apply_sort(&mut results, sort);
+            group_bursts(&mut results, |result| {
+                metadata.burst_for_path(std::path::Path::new(&result.path))
+            });
+            group_versions(&mut results);
+
+            let total = results.len();
+            let facets = compute_facets(&results, now_sec);
+            (results, total, facets)
         };
-
-        // 8. Ordering: best-match by default; explicit sort when requested.
-        apply_sort(&mut results, sort);
-        group_bursts(&mut results, |result| {
-            metadata.burst_for_path(std::path::Path::new(&result.path))
-        });
-        group_versions(&mut results);
-
-        let total = results.len();
-        let facets = compute_facets(&results, now_sec);
 
         if offset > 0 {
             let skip = offset.min(results.len());
@@ -1983,7 +2241,10 @@ fn matches_type_category(typ: &str, ext_opt: Option<&str>, is_dir: bool) -> bool
     if ext_is(typ, &["image"]) {
         return ext_is(
             ext,
-            &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "tif"],
+            &[
+                "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "tif", "heic",
+                "avif",
+            ],
         );
     }
     if ext_is(typ, &["pdf"]) {
@@ -2867,5 +3128,89 @@ mod tests {
         assert_eq!(classify_extension("zip"), (5, None));
         assert_eq!(classify_extension("unknown"), (6, None));
         assert_eq!(classify_extension("pdf"), (2, None));
+    }
+
+    #[test]
+    fn type_categories_cover_sheets_presentations_and_modern_images() {
+        assert!(matches_type_category("sheet", Some("xlsx"), false));
+        assert!(matches_type_category("sheet", Some("csv"), false));
+        assert!(!matches_type_category("doc", Some("xlsx"), false));
+        assert!(matches_type_category("presentation", Some("pptx"), false));
+        assert!(matches_type_category("presentation", Some("key"), false));
+        assert!(matches_type_category("image", Some("heic"), false));
+        assert!(matches_type_category("image", Some("avif"), false));
+    }
+
+    #[test]
+    fn ranked_pagination_returns_results_beyond_three_times_limit() {
+        let mut store = MetadataStore::without_db();
+        for i in 0..40u64 {
+            let name = format!("report-{i:02}.txt");
+            let path = format!("/tmp/babbage/page/{name}");
+            let mut e = entry(i + 1, &path, &name);
+            e.extension = Some("txt");
+            e.char_bloom = crate::search::fuzzy::compute_char_mask(&name);
+            store.add(e);
+        }
+
+        // offset (20) >= limit * 3 (15) used to return 0 results.
+        let page = SearchDispatcher::search_response_fast_sorted(
+            "report",
+            &store,
+            &None,
+            None,
+            false,
+            5,
+            0,
+            SortOrder::Best,
+            &[],
+            20,
+        );
+        assert_eq!(page.results.len(), 5);
+    }
+
+    #[test]
+    fn negated_content_and_regex_exclude_matching_files() {
+        let temp = temp_index("negated-content-re");
+        let index = temp.index.as_ref().unwrap();
+        let keep = "/tmp/babbage/neg/keep.txt";
+        let drop_content = "/tmp/babbage/neg/drop_secret.txt";
+        let drop_re = "/tmp/babbage/neg/drop_re.txt";
+
+        for (path, name, body) in [
+            (keep, "keep.txt", "common token safe body"),
+            (drop_content, "drop_secret.txt", "common token confidential"),
+            (drop_re, "drop_re.txt", "common token code999"),
+        ] {
+            index
+                .add_or_update(Path::new(path), name, body, 0, body.len() as u64, Some("txt"))
+                .unwrap();
+        }
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).unwrap();
+        for (id, path, name) in [
+            (1, keep, "keep.txt"),
+            (2, drop_content, "drop_secret.txt"),
+            (3, drop_re, "drop_re.txt"),
+        ] {
+            let mut e = entry(id, path, name);
+            e.extension = Some("txt");
+            e.char_bloom = crate::search::fuzzy::compute_char_mask(name);
+            db.upsert(&e).unwrap();
+        }
+        let metadata = MetadataStore::with_db(db);
+
+        let resp = SearchDispatcher::search_response_fast(
+            "common -content:confidential -re:code\\d+",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = resp.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![keep]);
     }
 }

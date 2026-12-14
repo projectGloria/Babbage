@@ -36,6 +36,9 @@ const UPSERT_NODE_SQL: &str = "INSERT INTO nodes (path, name, extension, size, m
 impl MetadataDb {
     pub fn begin_transaction(&self) -> Result<(), String> {
         let conn = self.conn.lock();
+        if !conn.is_autocommit() {
+            return Ok(());
+        }
         conn.execute("BEGIN", [])
             .map_err(|e| format!("Failed to begin transaction: {}", e))?;
         Ok(())
@@ -43,8 +46,21 @@ impl MetadataDb {
 
     pub fn commit_transaction(&self) -> Result<(), String> {
         let conn = self.conn.lock();
+        if conn.is_autocommit() {
+            return Ok(());
+        }
         conn.execute("COMMIT", [])
             .map_err(|e| format!("Failed to commit transaction: {}", e))?;
+        Ok(())
+    }
+
+    pub fn rollback_transaction(&self) -> Result<(), String> {
+        let conn = self.conn.lock();
+        if conn.is_autocommit() {
+            return Ok(());
+        }
+        conn.execute("ROLLBACK", [])
+            .map_err(|e| format!("Failed to rollback transaction: {}", e))?;
         Ok(())
     }
 
@@ -398,9 +414,9 @@ impl MetadataDb {
         let old_prefix = format!("{}{}", old_str, std::path::MAIN_SEPARATOR);
         let new_prefix = format!("{}{}", new_str, std::path::MAIN_SEPARATOR);
 
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
         let tx = conn
-            .unchecked_transaction()
+            .savepoint()
             .map_err(|e| format!("Failed to start rename transaction: {}", e))?;
 
         // Comparing paths in Rust avoids SQL `LIKE` metacharacter surprises
@@ -693,7 +709,7 @@ impl MetadataDb {
     ) -> Result<Vec<u64>, String> {
         let mut conn = self.conn.lock();
         let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .savepoint()
             .map_err(|e| format!("Failed to begin embedding batch tx: {}", e))?;
 
         for chunk in nodes.chunks(500) {
@@ -852,9 +868,9 @@ impl MetadataDb {
     /// models are not comparable. The in-memory [`crate::embed::UnitStore`] is
     /// cleared separately by the caller.
     pub fn reset_semantic_index(&self) -> Result<(), String> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
         let tx = conn
-            .unchecked_transaction()
+            .savepoint()
             .map_err(|e| format!("Failed to start semantic reset: {}", e))?;
         tx.execute("DELETE FROM units", [])
             .map_err(|e| format!("Failed to clear semantic units: {}", e))?;

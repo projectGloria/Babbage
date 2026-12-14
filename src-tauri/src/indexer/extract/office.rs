@@ -1,9 +1,21 @@
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use zip::ZipArchive;
+
+/// Maximum number of shared strings read from `xl/sharedStrings.xml`.
+const MAX_XLSX_SHARED_STRINGS: usize = 2000;
+
+/// Safe upper bound on decompressed bytes read from a single XML entry inside
+/// an Office/EPUB/ODT ZIP archive, protecting against ZIP bombs and unbounded
+/// XML buffering.
+fn decompressed_xml_cap(max_bytes: usize) -> u64 {
+    (max_bytes as u64)
+        .saturating_mul(16)
+        .clamp(4 * 1024 * 1024, 32 * 1024 * 1024)
+}
 
 /// Decodes an XML reference event (`&amp;`, `&#233;`, ...) to text.
 ///
@@ -22,9 +34,10 @@ pub fn extract_docx(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
 
-    let mut doc_file = archive.by_name("word/document.xml").ok()?;
-    // Stream XML directly instead of buffering entire document in memory
-    let mut reader = Reader::from_reader(std::io::BufReader::new(&mut doc_file));
+    let doc_file = archive.by_name("word/document.xml").ok()?;
+    let cap = decompressed_xml_cap(max_bytes);
+    // Stream XML directly with a hard decompressed-byte cap to prevent ZIP bombs
+    let mut reader = Reader::from_reader(BufReader::new(doc_file.take(cap)));
     reader.config_mut().trim_text(true);
 
     let mut text_out = String::new();
@@ -101,6 +114,7 @@ pub fn extract_pptx(path: &Path, max_bytes: usize) -> Option<String> {
     });
 
     let mut text_out = String::new();
+    let cap = decompressed_xml_cap(max_bytes);
 
     for (idx, slide_name) in slide_names.iter().enumerate() {
         if text_out.len() >= max_bytes {
@@ -108,19 +122,24 @@ pub fn extract_pptx(path: &Path, max_bytes: usize) -> Option<String> {
             break;
         }
 
-        let mut slide_file = match archive.by_name(slide_name) {
+        let slide_file = match archive.by_name(slide_name) {
             Ok(f) => f,
             Err(_) => continue,
         };
 
-        let mut reader = Reader::from_reader(std::io::BufReader::new(&mut slide_file));
+        let mut reader = Reader::from_reader(BufReader::new(slide_file.take(cap)));
         reader.config_mut().trim_text(true);
 
         let mut slide_text = String::new();
         let mut in_text = false;
         let mut buf = Vec::new();
+        let mut truncated = false;
 
         loop {
+            if text_out.len().saturating_add(slide_text.len()) >= max_bytes {
+                truncated = true;
+                break;
+            }
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(ref e)) => {
                     if e.name().as_ref() == "a:t" {
@@ -163,6 +182,11 @@ pub fn extract_pptx(path: &Path, max_bytes: usize) -> Option<String> {
             text_out.push_str(&format!("--- Slide {} ---\n", idx + 1));
             text_out.push_str(trimmed_slide);
         }
+
+        if truncated {
+            text_out.push_str("\n... [content truncated at limit]");
+            break;
+        }
     }
 
     let trimmed = text_out.trim().to_string();
@@ -177,16 +201,21 @@ pub fn extract_xlsx(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
 
-    // 1. Read shared strings if present
+    let cap = decompressed_xml_cap(max_bytes);
+
+    // 1. Read shared strings if present (bounded to MAX_XLSX_SHARED_STRINGS and cap bytes)
     let mut shared_strings = Vec::new();
-    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
-        let mut reader = Reader::from_reader(std::io::BufReader::new(&mut ss_file));
+    if let Ok(ss_file) = archive.by_name("xl/sharedStrings.xml") {
+        let mut reader = Reader::from_reader(BufReader::new(ss_file.take(cap)));
         reader.config_mut().trim_text(true);
         {
             let mut in_t = false;
             let mut current = String::new();
             let mut buf = Vec::new();
             loop {
+                if shared_strings.len() >= MAX_XLSX_SHARED_STRINGS {
+                    break;
+                }
                 match reader.read_event_into(&mut buf) {
                     Ok(Event::Start(ref e)) => {
                         if e.name().as_ref() == "t" {
@@ -200,6 +229,9 @@ pub fn extract_xlsx(path: &Path, max_bytes: usize) -> Option<String> {
                             // events, so text must span them.
                             shared_strings.push(std::mem::take(&mut current));
                             in_t = false;
+                            if shared_strings.len() >= MAX_XLSX_SHARED_STRINGS {
+                                break;
+                            }
                         }
                     }
                     Ok(Event::Text(ref e)) => {
@@ -250,12 +282,12 @@ pub fn extract_xlsx(path: &Path, max_bytes: usize) -> Option<String> {
             break;
         }
 
-        let mut sheet_file = match archive.by_name(sheet_name) {
+        let sheet_file = match archive.by_name(sheet_name) {
             Ok(f) => f,
             Err(_) => continue,
         };
 
-        let mut reader = Reader::from_reader(std::io::BufReader::new(&mut sheet_file));
+        let mut reader = Reader::from_reader(BufReader::new(sheet_file.take(cap)));
         reader.config_mut().trim_text(true);
 
         let mut in_v = false;
@@ -322,6 +354,7 @@ pub fn extract_epub(path: &Path, max_bytes: usize) -> Option<String> {
     chapter_files.sort();
 
     let mut text_out = String::new();
+    let cap = decompressed_xml_cap(max_bytes);
 
     for chap_name in chapter_files.iter().take(50) {
         if text_out.len() >= max_bytes {
@@ -329,12 +362,12 @@ pub fn extract_epub(path: &Path, max_bytes: usize) -> Option<String> {
             break;
         }
 
-        let mut chap_file = match archive.by_name(chap_name) {
+        let chap_file = match archive.by_name(chap_name) {
             Ok(f) => f,
             Err(_) => continue,
         };
 
-        let mut reader = Reader::from_reader(std::io::BufReader::new(&mut chap_file));
+        let mut reader = Reader::from_reader(BufReader::new(chap_file.take(cap)));
         reader.config_mut().trim_text(true);
 
         let mut buf = Vec::new();
@@ -380,9 +413,10 @@ pub fn extract_odt(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
 
-    let mut content_file = archive.by_name("content.xml").ok()?;
+    let content_file = archive.by_name("content.xml").ok()?;
+    let cap = decompressed_xml_cap(max_bytes);
 
-    let mut reader = Reader::from_reader(std::io::BufReader::new(&mut content_file));
+    let mut reader = Reader::from_reader(BufReader::new(content_file.take(cap)));
     reader.config_mut().trim_text(true);
 
     let mut text_out = String::new();
@@ -725,5 +759,35 @@ mod tests {
     fn odt_without_content_xml_is_none() {
         let fx = zip_fixture("odt-missing", &[("styles.xml", "<styles/>")]);
         assert!(extract_odt(&fx.0, 10_000).is_none());
+    }
+
+    #[test]
+    fn oversized_zip_bombed_xml_is_bounded_cleanly() {
+        // Construct a highly-compressible deflated ZIP entry whose uncompressed
+        // XML far exceeds the per-entry decompressed cap (~45 MB of non-text
+        // tags followed by a sentinel). The extractor must stop at the cap
+        // without OOM or scanning the entire decompressed stream.
+        let path = temp_path("zip-bomb");
+        {
+            let file = File::create(&path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("word/document.xml", options).unwrap();
+            writer.write_all(b"<w:body><w:p><w:r><w:t>prefix</w:t></w:r></w:p>").unwrap();
+            let chunk = "<w:empty/>".repeat(1000); // 10 KB per chunk
+            for _ in 0..4500 {
+                writer.write_all(chunk.as_bytes()).unwrap();
+            }
+            writer.write_all(b"<w:p><w:r><w:t>tail-beyond-cap</w:t></w:r></w:p></w:body>").unwrap();
+            writer.finish().unwrap();
+        }
+        let fx = Fixture(path);
+        let text = extract_docx(&fx.0, 1024).expect("prefix extracted before cap");
+        assert!(text.contains("prefix"), "got: {text:?}");
+        assert!(
+            !text.contains("tail-beyond-cap"),
+            "decompressed cap must stop reading before the 45 MB tail"
+        );
     }
 }

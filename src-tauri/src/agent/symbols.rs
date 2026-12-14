@@ -37,7 +37,8 @@ fn language_for_extension(ext: &str) -> Option<Language> {
         "rs" => Some(Language::Rust),
         "py" | "pyi" => Some(Language::Python),
         "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
-        "ts" | "tsx" | "mts" | "cts" => Some(Language::TypeScript),
+        "ts" | "mts" | "cts" => Some(Language::TypeScript),
+        "tsx" => Some(Language::Tsx),
         _ => None,
     }
 }
@@ -48,6 +49,7 @@ enum Language {
     Python,
     JavaScript,
     TypeScript,
+    Tsx,
 }
 
 impl Language {
@@ -57,6 +59,7 @@ impl Language {
             "python" | "py" => Some(Self::Python),
             "javascript" | "js" => Some(Self::JavaScript),
             "typescript" | "ts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
             _ => None,
         }
     }
@@ -66,7 +69,7 @@ impl Language {
             Self::Rust => "rust",
             Self::Python => "python",
             Self::JavaScript => "javascript",
-            Self::TypeScript => "typescript",
+            Self::TypeScript | Self::Tsx => "typescript",
         }
     }
 
@@ -76,8 +79,28 @@ impl Language {
             Self::Python => &["py", "pyi"],
             Self::JavaScript => &["js", "jsx", "mjs", "cjs"],
             Self::TypeScript => &["ts", "tsx", "mts", "cts"],
+            Self::Tsx => &["tsx"],
         }
     }
+}
+
+/// Extracts definitions from an already-loaded source string for `path`.
+pub fn extract_symbols_from_str(path: &std::path::Path, source: &str) -> Vec<SymbolHit> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(language) = language_for_extension(&extension) else {
+        return Vec::new();
+    };
+    parse_source(source, language)
+        .into_iter()
+        .map(|hit| SymbolHit {
+            path: path.to_string_lossy().into_owned(),
+            ..hit
+        })
+        .collect()
 }
 
 /// Extracts definitions from one source file. Returns an empty vec on parse
@@ -88,9 +111,9 @@ pub fn extract_symbols(path: &std::path::Path) -> Vec<SymbolHit> {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
         .unwrap_or_default();
-    let Some(language) = language_for_extension(&extension) else {
+    if language_for_extension(&extension).is_none() {
         return Vec::new();
-    };
+    }
     let Ok(metadata) = std::fs::metadata(path) else {
         return Vec::new();
     };
@@ -100,13 +123,7 @@ pub fn extract_symbols(path: &std::path::Path) -> Vec<SymbolHit> {
     let Ok(source) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    parse_source(&source, language)
-        .into_iter()
-        .map(|hit| SymbolHit {
-            path: path.to_string_lossy().into_owned(),
-            ..hit
-        })
-        .collect()
+    extract_symbols_from_str(path, &source)
 }
 
 fn parse_source(source: &str, language: Language) -> Vec<SymbolHit> {
@@ -125,6 +142,7 @@ fn parse_source(source: &str, language: Language) -> Vec<SymbolHit> {
             &mut parser,
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         ),
+        Language::Tsx => set(&mut parser, tree_sitter_typescript::LANGUAGE_TSX.into()),
     };
     let Some(tree) = parsed else {
         return Vec::new();
@@ -192,16 +210,16 @@ fn definition_of(
         (Language::JavaScript, "generator_function_declaration") => "function",
         (Language::JavaScript, "class_declaration") => "class",
         (Language::JavaScript, "method_definition") => "method",
-        (Language::TypeScript, "function_declaration") => "function",
-        (Language::TypeScript, "generator_function_declaration") => "function",
-        (Language::TypeScript, "class_declaration") => "class",
-        (Language::TypeScript, "method_definition") => "method",
-        (Language::TypeScript, "abstract_class_declaration") => "class",
-        (Language::TypeScript, "interface_declaration") => "interface",
-        (Language::TypeScript, "type_alias_declaration") => "type",
-        (Language::TypeScript, "enum_declaration") => "enum",
-        (Language::TypeScript, "internal_module") => "module",
-        (Language::TypeScript, "module") => "module",
+        (Language::TypeScript | Language::Tsx, "function_declaration") => "function",
+        (Language::TypeScript | Language::Tsx, "generator_function_declaration") => "function",
+        (Language::TypeScript | Language::Tsx, "class_declaration") => "class",
+        (Language::TypeScript | Language::Tsx, "method_definition") => "method",
+        (Language::TypeScript | Language::Tsx, "abstract_class_declaration") => "class",
+        (Language::TypeScript | Language::Tsx, "interface_declaration") => "interface",
+        (Language::TypeScript | Language::Tsx, "type_alias_declaration") => "type",
+        (Language::TypeScript | Language::Tsx, "enum_declaration") => "enum",
+        (Language::TypeScript | Language::Tsx, "internal_module") => "module",
+        (Language::TypeScript | Language::Tsx, "module") => "module",
         _ => return None,
     };
 
@@ -251,8 +269,8 @@ pub fn tool_find_symbol(session: &AgentSession<'_>, args: &Value) -> Result<Valu
         .unwrap_or(DEFAULT_PAGE_SIZE);
 
     // Scope and credential enforcement matches the other read tools.
-    let roots = session.scoped_roots();
-    let excluded_exts = session.excluded_extensions();
+    let roots = session.scoped_roots().map_err(|e| (e, false))?;
+    let excluded_exts = session.excluded_extensions().map_err(|e| (e, false))?;
     if let Some(path) = path
         && !super::agent_read_allowed(&roots, &excluded_exts, path)
     {
@@ -302,12 +320,19 @@ pub fn tool_find_symbol(session: &AgentSession<'_>, args: &Value) -> Result<Valu
             continue;
         }
 
-        if let Ok(source) = std::fs::read_to_string(candidate_path)
-            && !source.to_lowercase().contains(&needle)
-        {
+        let Ok(metadata) = std::fs::metadata(candidate_path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_PARSE_BYTES {
             continue;
         }
-        let extracted = extract_symbols(candidate_path);
+        let Ok(source) = std::fs::read_to_string(candidate_path) else {
+            continue;
+        };
+        if !source.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let extracted = extract_symbols_from_str(candidate_path, &source);
         files_parsed += 1;
         for hit in extracted {
             if hit.name.to_lowercase().contains(&needle) {
@@ -467,5 +492,13 @@ enum Choice { A, B }
             tool_find_symbol(&AgentSession::None, &json!({"query": "main"})).unwrap_err();
         assert!(!invalid);
         assert!(message.contains("No Babbage index"));
+    }
+
+    #[test]
+    fn tsx_definitions_with_jsx_are_extracted() {
+        let source = "interface Props { label: string }\nexport function Widget(p: Props) { return <div className=\"box\"><span>{p.label}</span></div>; }\n";
+        let hits = extract_symbols_from_str(std::path::Path::new("Widget.tsx"), source);
+        let names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
+        assert_eq!(names, vec!["Props", "Widget"]);
     }
 }

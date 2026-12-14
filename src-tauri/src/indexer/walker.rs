@@ -190,10 +190,32 @@ pub fn prunes_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     prunes_for_roots_with(roots, system_data_dirs())
 }
 
+fn path_starts_with(path: &std::path::Path, prefix: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut p_comps = path.components();
+        for pre in prefix.components() {
+            let Some(cur) = p_comps.next() else {
+                return false;
+            };
+            if cur.as_os_str().to_string_lossy().to_lowercase()
+                != pre.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
 fn prunes_for_roots_with(roots: &[PathBuf], system: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut prunes = runtime_dir_prunes();
     for dir in system {
-        if !roots.iter().any(|root| root.starts_with(&dir)) {
+        if !roots.iter().any(|root| path_starts_with(root, &dir)) {
             prunes.push(dir);
         }
     }
@@ -231,7 +253,9 @@ pub fn is_unpopulated_cloud_dir(_meta: &std::fs::Metadata) -> bool {
 
 /// True when `path` lives at or below any of `prune_roots`.
 pub fn starts_with_any(path: &std::path::Path, prune_roots: &[PathBuf]) -> bool {
-    prune_roots.iter().any(|root| path.starts_with(root))
+    prune_roots
+        .iter()
+        .any(|root| path_starts_with(path, root))
 }
 
 /// Per-entry state carried through jwalk: the metadata the directory listing
@@ -326,7 +350,7 @@ pub fn walk_directories(
                             if excluded_set.contains(&name) {
                                 return false;
                             }
-                            if sensitive_set.contains(&name) {
+                            if sensitive_set.contains(&name) || name.ends_with(".env") {
                                 return false;
                             }
                         }

@@ -1414,7 +1414,6 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "ini",
         "cfg",
         "conf",
-        "env",
         "dockerfile",
     ];
 
@@ -1519,7 +1518,6 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "bash",
         "zsh",
         "fish",
-        "env",
         "cfg",
         "ini",
         "conf",

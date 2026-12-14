@@ -93,6 +93,8 @@
     "folders_other": "{{count}} папки",
     "staysLocal": "Всё остаётся на этом компьютере.",
     "downloadToContinue": "Скачайте {{engine}}, чтобы продолжить.",
+    "ocrOptional": "Пакет OCR можно скачать позже в настройках.",
+    "skipForNow": "Пропустить пока",
     "back": "Назад",
     "continue": "Продолжить",
     "startIndexing": "Начать индексацию"

@@ -50,7 +50,7 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
 
   const reveal = async (path: string) => {
     try {
-      await invoke("open_folder", { path: path.replace(/[\\/][^\\/]+$/, "") });
+      await invoke("open_folder", { path });
     } catch (e) {
       console.error(e);
     }

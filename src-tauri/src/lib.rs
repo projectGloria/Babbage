@@ -363,10 +363,10 @@ pub fn run() {
         let _ = INSTANCE_LOCK.set(std::sync::Mutex::new(Some(file)));
     }
 
-    models::ensure_bundled_assets();
-
     maybe_apply_pending_rebuild();
     maybe_apply_pending_reset();
+
+    models::ensure_bundled_assets();
 
     // Reclaim what past upgrades left behind. Best-effort: a failure here must
     // never stop startup.
@@ -404,29 +404,6 @@ pub fn run() {
     crate::embed::set_max_semantic_units(config.content_max_semantic_units);
     ocr::set_engine(&config.ocr_engine);
 
-    // Self-heal on launch, without surprise downloads. HTTP downloads only
-    // happen when the user actually enabled OCR:
-    // - Tesseract language data only when the Tesseract binary is installed
-    //   but has no language. Without the binary the data is useless.
-    // - The PP-OCR (or Indra) pack only when OCR is on. (A crawl also fetches
-    //   it when needed; see `IndexerManager::sync_ocr_state`.)
-    if config.ocr_enabled {
-        std::thread::spawn(|| {
-            use crate::indexer::extract::image;
-            if image::tesseract_available() && !image::tesseract_usable() {
-                let _ = image::download_eng_tessdata();
-            }
-        });
-        if crate::ocr::accurate_compiled() && crate::ocr::runtime_loadable() {
-            // One download at a time: the selected engine's pack first.
-            if crate::ocr::engine_name() == crate::ocr::INDRA && !crate::ocr_indra::pack_present() {
-                let _ = crate::models::download_indra_pack();
-            } else if !crate::ocr::pack_present() {
-                let _ = crate::models::download_ocr_pack();
-            }
-        }
-    }
-
     // OCR engine selection (switching to PP-OCR when Tesseract is missing,
     // fetching its pack) happens at the start of every crawl, in
     // `IndexerManager::sync_ocr_state`, so it also runs in the daemon and
@@ -450,6 +427,8 @@ pub fn run() {
         (manager, None)
     };
 
+    // Register download-ready callbacks BEFORE spawning startup auto-downloads
+    // so a fast download can never finish before its callback is installed.
     // When the PP-OCR pack finishes downloading, OCR every image that was
     // indexed without it. In daemon mode the daemon owns the index: re-sending
     // the config makes it notice the new OCR signature and crawl.
@@ -477,6 +456,31 @@ pub fn run() {
         models::on_semantic_models_ready(move || {
             manager.on_semantic_model_changed();
         });
+    }
+
+    // Self-heal on launch, without surprise downloads. HTTP downloads only
+    // happen when the user actually enabled OCR and this process owns indexing
+    // (when the daemon is running, it manages OCR downloads itself so the two
+    // processes never race on `.part` files):
+    // - Tesseract language data only when the Tesseract binary is installed
+    //   but has no language. Without the binary the data is useless.
+    // - The PP-OCR (or Indra) pack only when OCR is on. (A crawl also fetches
+    //   it when needed; see `IndexerManager::sync_ocr_state`.)
+    if config.ocr_enabled && !daemon_available {
+        std::thread::spawn(|| {
+            use crate::indexer::extract::image;
+            if image::tesseract_available() && !image::tesseract_usable() {
+                let _ = image::download_eng_tessdata();
+            }
+        });
+        if crate::ocr::accurate_compiled() && crate::ocr::runtime_loadable() {
+            // One download at a time: the selected engine's pack first.
+            if crate::ocr::engine_name() == crate::ocr::INDRA && !crate::ocr_indra::pack_present() {
+                let _ = crate::models::download_indra_pack();
+            } else if !crate::ocr::pack_present() {
+                let _ = crate::models::download_ocr_pack();
+            }
+        }
     }
 
     let app_state = AppState {
@@ -660,10 +664,12 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    let is_daemon = handle.state::<AppState>().daemon.is_some();
                     let mut shown_busy = false;
                     let mut shown_theme = String::new();
                     loop {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let poll_ms = if is_daemon && !shown_busy { 2000 } else { 500 };
+                        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
                         let state = handle.state::<AppState>();
                         let busy = if let Some(daemon) = state.daemon.as_ref() {
                             daemon

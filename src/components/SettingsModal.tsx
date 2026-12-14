@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -7,6 +7,7 @@ import {
   Check,
   Copy,
   Filter,
+  FolderOpen,
   FolderTree,
   Info,
   Plus,
@@ -111,21 +112,26 @@ export function Settings({ onClose, initialSection, onConfigSaved }: SettingsPro
       .catch((err) => console.error("Failed to load config:", err));
   }, []);
 
+  const requestClose = useCallback(() => {
+    if (dirty) {
+      setDiscardOpen(true);
+      return;
+    }
+    onClose();
+  }, [dirty, onClose]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (document.body.dataset.ksCapture === "1") return;
       e.preventDefault();
       // Escape used to close the panel and throw the edits away with no
       // prompt. Ask first when there is something to lose.
-      if (dirty) {
-        setDiscardOpen(true);
-        return;
-      }
-      onClose();
+      requestClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, dirty]);
+  }, [requestClose]);
 
   const handleSave = async (reindex: boolean) => {
     if (!config) return;
@@ -188,7 +194,7 @@ export function Settings({ onClose, initialSection, onConfigSaved }: SettingsPro
           type="button"
           title={t("close")}
           aria-label={t("close")}
-          onClick={onClose}
+          onClick={requestClose}
           className="btn btn-ghost btn-icon absolute right-4 top-4 z-20 h-8 !rounded-full"
         >
           <X className="h-4 w-4" strokeWidth={1.75} />
@@ -531,6 +537,7 @@ function FoldersSection({
 }) {
   const { t } = useTranslation("settings");
   const [input, setInput] = useState("");
+  const [dragOver, setDragOver] = useState(false);
   const { stats } = useStats(null);
 
   const addDir = () => {
@@ -541,12 +548,62 @@ function FoldersSection({
     }
   };
 
-  const addDropped = (paths: string[]) =>
-    setConfig((c) => {
-      if (!c) return c;
-      const fresh = paths.filter((p) => !c.watched_dirs.includes(p));
-      return fresh.length ? { ...c, watched_dirs: [...c.watched_dirs, ...fresh] } : c;
-    });
+  const addDropped = useCallback(
+    (paths: string[]) =>
+      setConfig((c) => {
+        if (!c) return c;
+        const fresh = paths.filter((p) => !c.watched_dirs.includes(p));
+        return fresh.length ? { ...c, watched_dirs: [...c.watched_dirs, ...fresh] } : c;
+      }),
+    [setConfig],
+  );
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (!alive) return;
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setDragOver(true);
+          } else if (event.payload.type === "drop") {
+            setDragOver(false);
+            if (event.payload.paths.length > 0) {
+              addDropped(event.payload.paths);
+            }
+          } else {
+            setDragOver(false);
+          }
+        }),
+      )
+      .then((off) => {
+        if (alive) unlisten = off;
+        else off();
+      })
+      .catch(() => undefined);
+
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [addDropped]);
+
+  const browseForFolder = async () => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({
+        directory: true,
+        multiple: true,
+        title: t("folders.browseTitle"),
+      });
+      if (!picked) return;
+      addDropped(Array.isArray(picked) ? picked : [picked]);
+    } catch (err) {
+      console.warn("Folder picker unavailable:", err);
+    }
+  };
 
   return (
     <>
@@ -584,28 +641,31 @@ function FoldersSection({
         <div
           onDragOver={(e) => {
             e.preventDefault();
-            e.currentTarget.classList.add("border-accent", "text-fg");
+            setDragOver(true);
           }}
-          onDragLeave={(e) => {
-            e.currentTarget.classList.remove("border-accent", "text-fg");
+          onDragLeave={() => {
+            setDragOver(false);
           }}
-          onDrop={async (e) => {
+          onDrop={(e) => {
             e.preventDefault();
-            e.currentTarget.classList.remove("border-accent", "text-fg");
-            const paths: string[] = [];
-            for (const item of Array.from(e.dataTransfer.files)) {
-              const p = (item as File & { path?: string }).path;
-              if (p) paths.push(p);
-            }
-            if (paths.length === 0 && input.trim()) paths.push(input.trim());
-            addDropped(paths);
+            setDragOver(false);
           }}
-          className="mx-4 my-2.5 flex h-16 items-center justify-center rounded-control border border-dashed border-line text-[11px] text-subtle transition-colors duration-150"
+          className={`mx-4 my-2.5 flex h-16 items-center justify-center rounded-control border border-dashed text-[11px] transition-colors duration-150 ${
+            dragOver ? "border-accent text-fg" : "border-line text-subtle"
+          }`}
         >
           {t("folders.drop")}
         </div>
 
         <div className="flex gap-1.5 border-t border-line p-3">
+          <button
+            type="button"
+            onClick={browseForFolder}
+            className="btn btn-secondary h-8 shrink-0 px-3 text-[12px]"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            {t("folders.browse")}
+          </button>
           <input
             type="text"
             value={input}
@@ -903,22 +963,17 @@ function SearchSection({
                 className="field h-8 w-28 shrink-0 font-mono"
               />
               <span className="text-subtle">→</span>
-              <input
-                type="text"
-                value={alias.expansions.join(", ")}
+              <AliasExpansionInput
+                expansions={alias.expansions}
                 placeholder={t("search.expansions")}
-                onChange={(e) =>
+                onChange={(expansions) =>
                   setConfig((c) => {
                     if (!c) return c;
                     const aliases = [...(c.aliases ?? [])];
-                    aliases[i] = {
-                      ...aliases[i],
-                      expansions: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
-                    };
+                    aliases[i] = { ...aliases[i], expansions };
                     return { ...c, aliases };
                   })
                 }
-                className="field h-8 min-w-0 flex-1 font-mono"
               />
               <button
                 type="button"
@@ -1367,7 +1422,7 @@ function useResetPending(): boolean {
 /** Tracks keys the app persists in localStorage, so a reset starts clean. */
 function clearClientState() {
   try {
-    for (const key of ["babbage.theme", "babbage.view", "babbage.preview"]) {
+    for (const key of ["babbage.theme", "babbage.view", "babbage.preview", "babbage.language"]) {
       localStorage.removeItem(key);
     }
   } catch {
@@ -1691,6 +1746,56 @@ function AboutSection({
 
       {confirmOpen && <ResetDialog onClose={() => setConfirmOpen(false)} />}
     </>
+  );
+}
+
+function parseExpansions(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function AliasExpansionInput({
+  expansions,
+  placeholder,
+  onChange,
+}: {
+  expansions: string[];
+  placeholder: string;
+  onChange: (expansions: string[]) => void;
+}) {
+  const [raw, setRaw] = useState(() => expansions.join(", "));
+  const lastParsedRef = useRef(expansions.join("\u0000"));
+
+  const incomingKey = expansions.join("\u0000");
+  useEffect(() => {
+    if (incomingKey !== lastParsedRef.current) {
+      lastParsedRef.current = incomingKey;
+      setRaw(expansions.join(", "));
+    }
+  }, [incomingKey, expansions]);
+
+  return (
+    <input
+      type="text"
+      value={raw}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const nextRaw = e.target.value;
+        setRaw(nextRaw);
+        const parsed = parseExpansions(nextRaw);
+        lastParsedRef.current = parsed.join("\u0000");
+        onChange(parsed);
+      }}
+      onBlur={() => {
+        const parsed = parseExpansions(raw);
+        lastParsedRef.current = parsed.join("\u0000");
+        setRaw(parsed.join(", "));
+        onChange(parsed);
+      }}
+      className="field h-8 min-w-0 flex-1 font-mono"
+    />
   );
 }
 

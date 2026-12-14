@@ -720,6 +720,11 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
                 <X className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {ocrPackStatus.error}
               </p>
             )}
+            {indraPackStatus?.error && !indraPackStatus.downloading && (
+              <p className="flex items-start gap-2 break-words rounded-control bg-danger/10 px-3 py-2 text-[12px] text-danger">
+                <X className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {indraPackStatus.error}
+              </p>
+            )}
           </div>
 
         </div>
@@ -781,16 +786,9 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
         <p className="text-[12px] text-subtle">
           {step === 0
             ? t("footer.folders", { count: selectedDirs.length })
-            : ocrReady
-              ? t("footer.staysLocal")
-              : t("footer.downloadToContinue", {
-                  engine:
-                    effectiveOcrEngine === "indra"
-                      ? "Indra OCR"
-                      : effectiveOcrEngine === "accurate"
-                        ? "PP-OCRv6"
-                        : "Tesseract",
-                })}
+            : step === 1 && !ocrReady
+              ? t("footer.ocrOptional")
+              : t("footer.staysLocal")}
         </p>
         <div className="flex items-center gap-2">
           {step > 0 && (
@@ -807,10 +805,10 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
             <button
               type="button"
               onClick={() => setStep(2)}
-              disabled={selectedDirs.length === 0 || !ocrReady}
+              disabled={selectedDirs.length === 0}
               className="btn btn-primary h-10 px-5"
             >
-              {t("footer.continue")} <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+              {ocrReady ? t("footer.continue") : t("footer.skipForNow")} <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
             </button>
           )}
           {step === 2 && (

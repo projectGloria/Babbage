@@ -475,29 +475,34 @@ impl AgentSession<'_> {
     }
 
     /// Configured agent-scope roots, fetched once per call. Empty means the
-    /// whole index is visible to agents.
-    pub fn scoped_roots(&self) -> Vec<String> {
+    /// whole index is visible to agents. Fails closed if the daemon cannot
+    /// provide its config so a transient IPC error never drops scope checks.
+    pub fn scoped_roots(&self) -> Result<Vec<String>, String> {
         match self {
-            Self::Daemon => crate::daemon::request("get_config", json!({}))
-                .ok()
-                .and_then(|value| serde_json::from_value::<BabbageConfig>(value).ok())
-                .map(|config| config.agent_scoped_roots)
-                .unwrap_or_default(),
-            Self::Local(index) => index.config.agent_scoped_roots.clone(),
-            Self::None => Vec::new(),
+            Self::Daemon => {
+                let value = crate::daemon::request("get_config", json!({}))?;
+                let config: BabbageConfig = serde_json::from_value(value)
+                    .map_err(|e| format!("invalid daemon config: {}", e))?;
+                Ok(config.agent_scoped_roots)
+            }
+            Self::Local(index) => Ok(index.config.agent_scoped_roots.clone()),
+            Self::None => Ok(Vec::new()),
         }
     }
 
-    /// Extensions the index refuses to read content from.
-    pub fn excluded_extensions(&self) -> Vec<String> {
+    /// Extensions the index refuses to read content from. Fails closed on
+    /// daemon IPC errors so credential/excluded-extension checks cannot be
+    /// bypassed during transient failures.
+    pub fn excluded_extensions(&self) -> Result<Vec<String>, String> {
         match self {
-            Self::Daemon => crate::daemon::request("get_config", json!({}))
-                .ok()
-                .and_then(|value| serde_json::from_value::<BabbageConfig>(value).ok())
-                .map(|config| config.excluded_extensions)
-                .unwrap_or_default(),
-            Self::Local(index) => index.config.excluded_extensions.clone(),
-            Self::None => Vec::new(),
+            Self::Daemon => {
+                let value = crate::daemon::request("get_config", json!({}))?;
+                let config: BabbageConfig = serde_json::from_value(value)
+                    .map_err(|e| format!("invalid daemon config: {}", e))?;
+                Ok(config.excluded_extensions)
+            }
+            Self::Local(index) => Ok(index.config.excluded_extensions.clone()),
+            Self::None => Ok(Vec::new()),
         }
     }
 
@@ -864,16 +869,11 @@ fn path_is_denied(path_str: &str, excluded_extensions: &[String]) -> bool {
         .rsplit_once('.')
         .map(|(_, ext)| ext)
         .unwrap_or_default();
-    if !extension.is_empty()
+    !extension.is_empty()
         && (ALWAYS_DENIED_EXTENSIONS.contains(&extension)
             || excluded_extensions
                 .iter()
                 .any(|excluded| excluded.trim_start_matches('.').eq_ignore_ascii_case(extension)))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Whether the agent surface may read `path` directly.
@@ -903,6 +903,66 @@ pub fn agent_read_allowed(roots: &[String], excluded_extensions: &[String], path
     true
 }
 
+/// Strips positive `in:` tokens and leading directory-like tokens from `base`
+/// when `scope_paths` is non-empty, preventing query injection from widening
+/// an agent-scoped search (multiple include scopes are OR'd by the search
+/// dispatcher).
+fn sanitize_query_for_scope(base: &str, scope_paths: &[String]) -> String {
+    if scope_paths.is_empty() {
+        return base.to_string();
+    }
+    use crate::query::lexer::{Token, tokenize};
+    let mut parts = Vec::new();
+    for (idx, token) in tokenize(base).into_iter().enumerate() {
+        match token {
+            Token::Word(w) => {
+                let is_dir_like = w.ends_with('/')
+                    || w.ends_with('\\')
+                    || w.starts_with("~/")
+                    || w.starts_with("./");
+                if idx == 0 && is_dir_like {
+                    continue;
+                }
+                parts.push(w);
+            }
+            Token::Quoted(s) => {
+                parts.push(format!("\"{}\"", escape_query_value(&s)));
+            }
+            Token::NegatedWord(w) => {
+                parts.push(format!("-{}", w));
+            }
+            Token::NegatedQuoted(s) => {
+                parts.push(format!("-\"{}\"", escape_query_value(&s)));
+            }
+            Token::Regex(p) => {
+                parts.push(format!("re:\"{}\"", escape_query_value(&p)));
+            }
+            Token::KeyValue {
+                negated,
+                key,
+                value,
+                quoted_value,
+            } => {
+                if !negated && key.eq_ignore_ascii_case("in") {
+                    continue;
+                }
+                let prefix = if negated { "-" } else { "" };
+                if quoted_value || value.chars().any(char::is_whitespace) {
+                    parts.push(format!(
+                        "{}{}:\"{}\"",
+                        prefix,
+                        key,
+                        escape_query_value(&value)
+                    ));
+                } else {
+                    parts.push(format!("{}{}:{}", prefix, key, value));
+                }
+            }
+        }
+    }
+    parts.join(" ")
+}
+
 /// Composes a Babbage query from a base query plus one or more scope paths.
 ///
 /// Like [`compose_query`], but every scope path becomes an `in:"..."` token
@@ -914,11 +974,12 @@ pub fn compose_query_scoped(
     modified_after: Option<&str>,
     exhaustive: bool,
 ) -> String {
+    let sanitized_base = sanitize_query_for_scope(base, scope_paths);
     let (first, rest) = match scope_paths.split_first() {
         Some((first, rest)) => (Some(first.as_str()), rest),
         None => (None, &[][..]),
     };
-    let mut composed = compose_query(base, first, ext, modified_after, exhaustive);
+    let mut composed = compose_query(&sanitized_base, first, ext, modified_after, exhaustive);
     for path in rest {
         if !composed.is_empty() {
             composed.push(' ');
@@ -987,17 +1048,36 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// Random-enough token for a loopback-only local socket or HTTP endpoint.
+/// High-entropy bearer token for a loopback-only local socket or HTTP endpoint.
 ///
-/// Not cryptographic: the threat model is other local processes, and the
-/// token file is 0600. Same scheme the daemon uses for its socket token.
+/// Derives 256 bits from the OS CSPRNG (via 4 `RandomState` instances) mixed
+/// with PID and timestamp through SHA-256, hex encoded (64 chars).
 pub fn new_connection_token() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::fmt::Write;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = Sha256::new();
+    for i in 0u64..4 {
+        let state = RandomState::new();
+        let mut h = state.build_hasher();
+        h.write_u64(i);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    hasher.update(std::process::id().to_le_bytes());
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:x}-{:x}", std::process::id(), nanos)
+    hasher.update(nanos.to_le_bytes());
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{:02x}", byte);
+    }
+    out
 }
 
 /// Unix timestamp (seconds) used for `as_of` / freshness fields.
@@ -1179,5 +1259,28 @@ mod scope_tests {
         };
         assert_eq!(lexical_scope_path("/a/../..").to_string_lossy(), above_root);
         assert_eq!(lexical_scope_path("../a").to_string_lossy(), relative_escape);
+    }
+
+    #[test]
+    fn compose_query_scoped_strips_injected_in_and_leading_dir() {
+        let roots = vec!["/allowed".to_string()];
+        let q = compose_query_scoped("foo in:/outside -in:tmp", &roots, None, None, false);
+        assert!(!q.contains("/outside"), "got: {q}");
+        assert!(q.contains("in:\"/allowed\""), "got: {q}");
+        assert!(q.contains("-in:tmp"), "got: {q}");
+
+        let q2 = compose_query_scoped("/outside/ foo", &roots, None, None, false);
+        assert!(!q2.contains("/outside"), "got: {q2}");
+        assert!(q2.contains("foo"), "got: {q2}");
+    }
+
+    #[test]
+    fn new_connection_token_is_64_hex_chars_and_unique() {
+        let a = new_connection_token();
+        let b = new_connection_token();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

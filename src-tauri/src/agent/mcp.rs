@@ -593,7 +593,11 @@ fn run_search(
 
     // Agent-scope enforcement (read-only scoping per root): intersect the
     // requested path with the configured roots, or default to their union.
-    let scope_paths = super::agent_scope_paths(&session.scoped_roots(), path.as_deref())
+    let scoped_roots = session.scoped_roots().map_err(ToolFailure::Execution)?;
+    let excluded_exts = session
+        .excluded_extensions()
+        .map_err(ToolFailure::Execution)?;
+    let scope_paths = super::agent_scope_paths(&scoped_roots, path.as_deref())
         .map_err(ToolFailure::Invalid)?;
     let composed = compose_query_scoped(
         base_query,
@@ -607,35 +611,75 @@ fn run_search(
         .search_page(&composed, page_size, offset)
         .map_err(ToolFailure::Execution)?;
 
+    // Defense in depth: hard-filter every returned path against configured
+    // agent_scoped_roots so injected `in:` or leading-directory tokens can
+    // never leak out-of-scope files.
+    let raw_count = response.results.len();
+    let allowed_results: Vec<&crate::search::SearchResult> = response
+        .results
+        .iter()
+        .filter(|result| super::agent_path_allowed(&scoped_roots, &result.path))
+        .collect();
+    let dropped = raw_count.saturating_sub(allowed_results.len());
+    let effective_total = if response.mode == "exhaustive" {
+        allowed_results.len()
+    } else {
+        response.total.saturating_sub(dropped)
+    };
+
     // Ranked results already applied the offset in the dispatcher.
     // Exhaustive mode intentionally ignores the display limit, so slice here.
     let page: Vec<&crate::search::SearchResult> = if response.mode == "exhaustive" {
-        response
-            .results
-            .iter()
+        allowed_results
+            .into_iter()
             .skip(offset)
             .take(page_size)
             .collect()
     } else {
-        response.results.iter().collect()
+        allowed_results
     };
 
-    let paths: Vec<String> = page.iter().map(|result| result.path.clone()).collect();
-    let snippets = snippet_query
+    let readable_mask: Vec<bool> = page
+        .iter()
+        .map(|result| agent_read_allowed(&scoped_roots, &excluded_exts, &result.path))
+        .collect();
+    let readable_paths: Vec<String> = page
+        .iter()
+        .zip(readable_mask.iter())
+        .filter(|(_, readable)| **readable)
+        .map(|(result, _)| result.path.clone())
+        .collect();
+    let fetched_snippets = snippet_query
         .map(str::trim)
         .filter(|query| !query.is_empty())
-        .map(|query| session.snippets(&paths, query))
-        .unwrap_or_else(|| vec![None; paths.len()]);
+        .filter(|_| !readable_paths.is_empty())
+        .map(|query| session.snippets(&readable_paths, query))
+        .unwrap_or_else(|| vec![None; readable_paths.len()]);
+    let mut snippet_iter = fetched_snippets.into_iter();
+    let snippets: Vec<Option<String>> = readable_mask
+        .iter()
+        .map(|&readable| {
+            if readable {
+                snippet_iter.next().flatten()
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let mut snippet_budget_chars = SEARCH_TOKEN_BUDGET.saturating_mul(4);
     let results: Vec<Value> = page
         .iter()
         .enumerate()
         .map(|(idx, result)| {
-            let full = result
-                .snippet
-                .as_deref()
-                .or_else(|| snippets.get(idx).and_then(|snippet| snippet.as_deref()));
+            let full = if readable_mask[idx] {
+                result
+                    .snippet
+                    .as_deref()
+                    .or_else(|| snippets.get(idx).and_then(|snippet| snippet.as_deref()))
+            } else {
+                None
+            };
             let (snippet, snippet_truncated) = match full {
                 None => (None, false),
                 Some(_) if snippet_budget_chars == 0 => (None, true),
@@ -661,7 +705,7 @@ fn run_search(
 
     let returned = results.len();
     let consumed = offset.saturating_add(returned);
-    let has_more = consumed < response.total;
+    let has_more = consumed < effective_total;
     let cursor_limit_reached = has_more && consumed >= MAX_OFFSET;
     let next_cursor = if cursor_limit_reached {
         // Switch to keyset pagination: the next page starts after the last
@@ -678,7 +722,7 @@ fn run_search(
     Ok(json!({
         "results": results,
         "returned": returned,
-        "total": response.total,
+        "total": effective_total,
         "mode": response.mode,
         "page_size": page_size,
         "next_cursor": next_cursor,
@@ -703,7 +747,11 @@ fn run_search_keyset(
     let ext = optional_string(args, "ext")?;
     let modified_after = optional_string(args, "modified_after")?;
 
-    let scope_paths = super::agent_scope_paths(&session.scoped_roots(), path.as_deref())
+    let scoped_roots = session.scoped_roots().map_err(ToolFailure::Execution)?;
+    let excluded_exts = session
+        .excluded_extensions()
+        .map_err(ToolFailure::Execution)?;
+    let scope_paths = super::agent_scope_paths(&scoped_roots, path.as_deref())
         .map_err(ToolFailure::Invalid)?;
     let composed = compose_query_scoped(
         base_query,
@@ -717,24 +765,62 @@ fn run_search_keyset(
         .search_page_after(&composed, page_size, start_after)
         .map_err(ToolFailure::Execution)?;
 
-    let paths: Vec<String> = response.results.iter().map(|r| r.path.clone()).collect();
-    let snippets = snippet_query
+    // Hard-filter against agent_scoped_roots and slice to `page_size` BEFORE
+    // extracting snippets so we never extract 10,000 snippets or prematurely
+    // terminate pagination.
+    let allowed_results: Vec<&crate::search::SearchResult> = response
+        .results
+        .iter()
+        .filter(|result| super::agent_path_allowed(&scoped_roots, &result.path))
+        .collect();
+    let total_after_filter = allowed_results.len();
+    let has_more = total_after_filter > page_size
+        || (total_after_filter == page_size && response.total >= MAX_OFFSET);
+    let page: Vec<&crate::search::SearchResult> =
+        allowed_results.into_iter().take(page_size).collect();
+
+    let readable_mask: Vec<bool> = page
+        .iter()
+        .map(|result| agent_read_allowed(&scoped_roots, &excluded_exts, &result.path))
+        .collect();
+    let readable_paths: Vec<String> = page
+        .iter()
+        .zip(readable_mask.iter())
+        .filter(|(_, readable)| **readable)
+        .map(|(result, _)| result.path.clone())
+        .collect();
+    let fetched_snippets = snippet_query
         .map(str::trim)
         .filter(|query| !query.is_empty())
-        .map(|query| session.snippets(&paths, query))
-        .unwrap_or_else(|| vec![None; paths.len()]);
+        .filter(|_| !readable_paths.is_empty())
+        .map(|query| session.snippets(&readable_paths, query))
+        .unwrap_or_else(|| vec![None; readable_paths.len()]);
+    let mut snippet_iter = fetched_snippets.into_iter();
+    let snippets: Vec<Option<String>> = readable_mask
+        .iter()
+        .map(|&readable| {
+            if readable {
+                snippet_iter.next().flatten()
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let mut snippet_budget_chars = SEARCH_TOKEN_BUDGET.saturating_mul(4);
-    let results: Vec<Value> = response
-        .results
+    let results: Vec<Value> = page
         .iter()
         .enumerate()
         .map(|(idx, result)| {
-            let (snippet, snippet_truncated) = match result
-                .snippet
-                .as_deref()
-                .or_else(|| snippets.get(idx).and_then(|s| s.as_deref()))
-            {
+            let full = if readable_mask[idx] {
+                result
+                    .snippet
+                    .as_deref()
+                    .or_else(|| snippets.get(idx).and_then(|s| s.as_deref()))
+            } else {
+                None
+            };
+            let (snippet, snippet_truncated) = match full {
                 None => (None, false),
                 Some(_) if snippet_budget_chars == 0 => (None, true),
                 Some(full) => {
@@ -758,11 +844,8 @@ fn run_search_keyset(
         .collect();
 
     let returned = results.len();
-    let has_more = returned == page_size;
     let next_cursor = if has_more {
-        response
-            .results
-            .last()
+        page.last()
             .map(|result| Value::String(encode_path_cursor(&result.path)))
             .unwrap_or(Value::Null)
     } else {
@@ -774,7 +857,7 @@ fn run_search_keyset(
         "returned": returned,
         // With a keyset the total is relative to the window: an honest lower
         // bound, not the whole set.
-        "total": response.total,
+        "total": total_after_filter,
         "total_is_lower_bound": response.total >= MAX_OFFSET,
         "mode": "exhaustive",
         "page_size": page_size,
@@ -796,11 +879,11 @@ fn tool_read_snippet(session: &AgentSession<'_>, args: &Value) -> Result<Value, 
 
     // Scope enforcement applies to direct reads too, and secret-bearing files
     // stay unreadable even when the whole tree is in scope.
-    if !agent_read_allowed(
-        &session.scoped_roots(),
-        &session.excluded_extensions(),
-        path,
-    ) {
+    let scoped_roots = session.scoped_roots().map_err(ToolFailure::Execution)?;
+    let excluded_exts = session
+        .excluded_extensions()
+        .map_err(ToolFailure::Execution)?;
+    if !agent_read_allowed(&scoped_roots, &excluded_exts, path) {
         return Err(ToolFailure::Invalid(
             "Invalid params: path is outside the configured agent scope".to_string(),
         ));
@@ -883,12 +966,32 @@ fn tool_similar_images(session: &AgentSession<'_>, args: &Value) -> Result<Value
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
         .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'path' is required".to_string()))?;
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, MAX_PAGE_SIZE as u64) as usize)
+        .unwrap_or(DEFAULT_PAGE_SIZE);
 
-    let results = session
-        .find_similar_images(path, limit)
+    let scoped_roots = session.scoped_roots().map_err(ToolFailure::Execution)?;
+    let excluded_exts = session
+        .excluded_extensions()
         .map_err(ToolFailure::Execution)?;
+    if !agent_read_allowed(&scoped_roots, &excluded_exts, path) {
+        return Err(ToolFailure::Invalid(
+            "Invalid params: path is outside the configured agent scope".to_string(),
+        ));
+    }
+
+    let results: Vec<_> = session
+        .find_similar_images(path, limit)
+        .map_err(ToolFailure::Execution)?
+        .into_iter()
+        .filter(|item| agent_read_allowed(&scoped_roots, &excluded_exts, &item.path))
+        .take(limit)
+        .collect();
 
     Ok(json!({
         "path": path,
@@ -1623,7 +1726,8 @@ mod tests {
             }),
         ));
         let second_results = second["results"].as_array().unwrap();
-        assert!(!second_results.is_empty());
+        assert_eq!(second_results.len(), 2, "keyset page must respect page_size");
+        assert_eq!(second["has_more"], true);
         for result in second_results {
             let path = result["path"].as_str().unwrap();
             assert!(
@@ -1634,6 +1738,21 @@ mod tests {
             );
         }
         assert_eq!(second["cursor_limit_reached"], false);
+
+        let third_cursor = second["next_cursor"].as_str().unwrap().to_string();
+        let third = payload(&call(
+            &fixture,
+            "search",
+            json!({
+                "query": "needle",
+                "mode": "exhaustive",
+                "page_size": 2,
+                "cursor": third_cursor
+            }),
+        ));
+        assert_eq!(third["returned"], 1);
+        assert_eq!(third["has_more"], false);
+        assert!(third["next_cursor"].is_null());
     }
 
     #[test]
@@ -1843,5 +1962,102 @@ mod tests {
         // Missing required 'path' parameter returns INVALID_PARAMS
         let call_resp = call(&fixture, "similar_images", json!({}));
         assert_eq!(call_resp["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn search_cannot_bypass_agent_scoped_roots_via_in_injection() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "babbage-mcp-scope-bypass-{}-{}-{}",
+            std::process::id(),
+            seq,
+            nanos
+        ));
+        let allowed = dir.join("allowed");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let config = BabbageConfig {
+            watched_dirs: vec![dir.clone()],
+            agent_scoped_roots: vec![allowed.to_string_lossy().into_owned()],
+            ..BabbageConfig::default()
+        };
+        config.save_to(&dir).unwrap();
+
+        let allowed_file = allowed.join("ok.txt");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&allowed_file, "foo shared needle inside").unwrap();
+        fs::write(&outside_file, "foo shared needle outside").unwrap();
+
+        let db = MetadataDb::open_in_dir(&dir).unwrap();
+        let index_dir = dir.join("index");
+        let content_index = ContentIndex::new(&index_dir).unwrap();
+        for (id, path, is_dir) in [
+            (1u64, allowed.clone(), true),
+            (2u64, outside.clone(), true),
+            (3u64, allowed_file.clone(), false),
+            (4u64, outside_file.clone(), false),
+        ] {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            db.upsert(&FileEntry {
+                id,
+                path: path.clone(),
+                name: name.clone(),
+                extension: if is_dir {
+                    None
+                } else {
+                    crate::indexer::walker::intern_extension(Some("txt"))
+                },
+                size: 25,
+                modified: 100,
+                is_dir,
+                dev: 0,
+                ino: 0,
+                char_bloom: crate::search::fuzzy::compute_char_mask(&name),
+                content_pending: false,
+            })
+            .unwrap();
+            if !is_dir {
+                let text = fs::read_to_string(&path).unwrap();
+                content_index
+                    .add_or_update(&path, &name, &text, 100, text.len() as u64, Some("txt"))
+                    .unwrap();
+            }
+        }
+        content_index.commit().unwrap();
+        drop(content_index);
+        drop(db);
+
+        let index = HeadlessIndex::open_at(&dir).expect("open headless index");
+        let fixture = Fixture {
+            index: Some(index),
+            dir,
+        };
+
+        let injected = format!("foo in:\"{}\"", outside.to_string_lossy());
+        for mode in ["ranked", "exhaustive"] {
+            let res = payload(&call(
+                &fixture,
+                "search",
+                json!({"query": injected, "mode": mode, "page_size": 10}),
+            ));
+            let results = res["results"].as_array().unwrap();
+            assert!(!results.is_empty(), "mode={mode}: expected allowed match");
+            for item in results {
+                let p = item["path"].as_str().unwrap();
+                assert!(
+                    !p.contains("secret.txt"),
+                    "mode={mode}: out-of-scope file leaked via in: injection: {p}"
+                );
+            }
+        }
     }
 }

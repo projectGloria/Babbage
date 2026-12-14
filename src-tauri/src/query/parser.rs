@@ -251,17 +251,33 @@ pub fn parse_query(
                                     resolved_scope = true;
                                 }
                                 TrieMatchResult::Ambiguous(candidates) => {
-                                    push_term!(Term {
-                                        text: value.clone(),
-                                        field: TermField::Path,
-                                        phrase: false,
-                                        is_regex: false,
-                                    });
-                                    for cand in candidates.iter().take(2) {
-                                        hints.push(format!(
-                                            "did you mean 📁 {}?",
-                                            cand.path.to_string_lossy()
-                                        ));
+                                    if negated {
+                                        for cand in &candidates {
+                                            scopes.push(Scope {
+                                                dir_id: cand.dir_idx as u64,
+                                                include: false,
+                                                path: cand.path.clone(),
+                                            });
+                                        }
+                                        active_filters_dto.push(ActiveFilterDto {
+                                            raw: raw_token.clone(),
+                                            filter_type: "in".to_string(),
+                                            value: value.clone(),
+                                            negated: true,
+                                        });
+                                    } else {
+                                        push_term!(Term {
+                                            text: value.clone(),
+                                            field: TermField::Path,
+                                            phrase: false,
+                                            is_regex: false,
+                                        });
+                                        for cand in candidates.iter().take(2) {
+                                            hints.push(format!(
+                                                "did you mean 📁 {}?",
+                                                cand.path.to_string_lossy()
+                                            ));
+                                        }
                                     }
                                     resolved_scope = true;
                                 }
@@ -1128,5 +1144,30 @@ mod tests {
 
         let route = crate::query::router::route_query(&query);
         assert_eq!(route, crate::query::router::QueryRoute::VisualSearch);
+    }
+
+    #[test]
+    fn negated_ambiguous_in_excludes_all_matching_dirs_without_positive_term() {
+        let entries = vec![
+            file_entry(PathBuf::from("/a/src"), true),
+            file_entry(PathBuf::from("/b/src"), true),
+        ];
+        let path_index: HashMap<PathBuf, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.clone(), i))
+            .collect();
+        let trie = DirectoryTrie::build(&entries, &path_index, 1);
+
+        let query = parse_query("hello -in:src", &entries, &path_index, Some(&trie), 1);
+        assert_eq!(query.terms, vec![term("hello")]);
+        assert_eq!(query.scopes.len(), 2);
+        assert!(query.scopes.iter().all(|s| !s.include));
+        assert!(
+            query
+                .active_filters_dto
+                .iter()
+                .any(|f| f.filter_type == "in" && f.value == "src" && f.negated)
+        );
     }
 }

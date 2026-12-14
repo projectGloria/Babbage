@@ -114,7 +114,13 @@ export function IndexingBanner() {
 
   if (!status) return null;
 
-  const busy = status.is_indexing || (status.phase != null && status.phase !== "idle");
+  const activePhase =
+    status.phase != null &&
+    status.phase !== "idle" &&
+    status.phase !== "paused" &&
+    status.phase !== "error";
+  const busy =
+    (status.is_indexing && status.phase !== "paused" && status.phase !== "error") || activePhase;
   if (!busy) return null;
 
   const { label, detail } = describe(status, t);

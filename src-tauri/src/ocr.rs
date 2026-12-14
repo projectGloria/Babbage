@@ -142,7 +142,7 @@ fn runtime_candidates(exe: &Path, file_name: &str) -> Vec<PathBuf> {
 }
 
 /// Outcome of the one-time runtime probe: `Ok(path)` or a reason.
-#[cfg(feature = "accurate-ocr")]
+#[cfg(any(feature = "accurate-ocr", feature = "smart-embeddings"))]
 fn runtime_probe() -> &'static Result<String, String> {
     use std::sync::OnceLock;
 
@@ -200,24 +200,24 @@ fn runtime_probe() -> &'static Result<String, String> {
 
 /// Detailed error from the ONNX Runtime loader, if loading failed.
 pub fn runtime_error() -> Option<String> {
-    #[cfg(feature = "accurate-ocr")]
+    #[cfg(any(feature = "accurate-ocr", feature = "smart-embeddings"))]
     {
         runtime_probe().as_ref().err().cloned()
     }
-    #[cfg(not(feature = "accurate-ocr"))]
+    #[cfg(not(any(feature = "accurate-ocr", feature = "smart-embeddings")))]
     {
-        Some("accurate-ocr feature is not compiled in".to_string())
+        Some("ONNX Runtime feature is not compiled in".to_string())
     }
 }
 
 /// True when the dynamic ONNX Runtime library can be loaded. Probed once per
 /// process: installing the library later requires a restart.
 pub fn runtime_loadable() -> bool {
-    #[cfg(feature = "accurate-ocr")]
+    #[cfg(any(feature = "accurate-ocr", feature = "smart-embeddings"))]
     {
         runtime_probe().is_ok()
     }
-    #[cfg(not(feature = "accurate-ocr"))]
+    #[cfg(not(any(feature = "accurate-ocr", feature = "smart-embeddings")))]
     {
         false
     }

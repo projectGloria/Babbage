@@ -306,6 +306,7 @@ const BUSY_DOWNLOAD: &str =
 #[derive(Default)]
 struct DownloadState {
     running: Option<Pack>,
+    running_id: u64,
     progress: Option<(Pack, ModelProgress)>,
     error: Option<(Pack, String)>,
 }
@@ -332,6 +333,7 @@ impl DownloadState {
 }
 
 static STATE: OnceLock<Mutex<DownloadState>> = OnceLock::new();
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn state() -> &'static Mutex<DownloadState> {
     STATE.get_or_init(|| Mutex::new(DownloadState::default()))
@@ -352,12 +354,45 @@ fn set_error(pack: Pack, error: Option<String>) {
     with_state(|state| state.error = error.map(|error| (pack, error)));
 }
 
-fn set_running(pack: Option<Pack>) {
-    with_state(|state| state.running = pack);
+fn clear_running_if(run_id: u64) {
+    with_state(|state| {
+        if state.running_id == run_id {
+            state.running = None;
+        }
+    });
 }
 
 fn download_running() -> bool {
     with_state(|state| state.running.is_some())
+}
+
+/// RAII guard that releases `DownloadState::running` when the download finishes
+/// or unwinds on panic, without ever clobbering a newer download run.
+struct RunningGuard {
+    run_id: u64,
+    released: bool,
+}
+
+impl RunningGuard {
+    fn new(run_id: u64) -> Self {
+        Self {
+            run_id,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            clear_running_if(self.run_id);
+        }
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn user_models_dir() -> PathBuf {
@@ -621,21 +656,23 @@ fn start_download(
         return Err("Unknown model pack; refusing to start a download.".to_string());
     };
 
-    let already_running = with_state(|state| {
+    let run_id = with_state(|state| {
         if state.running.is_some() {
-            true
+            None
         } else {
+            let id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             state.running = Some(pack);
-            false
+            state.running_id = id;
+            Some(id)
         }
     });
-    if already_running {
+    let Some(run_id) = run_id else {
         return Err(BUSY_DOWNLOAD.to_string());
-    }
+    };
 
     if let Err(error) = ensure_dir(&dir) {
         set_error(pack, Some(error.clone()));
-        set_running(None);
+        clear_running_if(run_id);
         return Err(error);
     }
 
@@ -644,18 +681,25 @@ fn start_download(
 
     let spawned = std::thread::Builder::new()
         .name(thread_name.to_string())
-        .spawn(move || run_download(dir, artifacts, pack, label));
+        .spawn(move || run_download(dir, artifacts, pack, label, run_id));
 
     if let Err(e) = spawned {
         let error = format!("Failed to start {} download thread: {}", label, e);
         set_error(pack, Some(error.clone()));
-        set_running(None);
+        clear_running_if(run_id);
         return Err(error);
     }
     Ok(())
 }
 
-fn run_download(dir: PathBuf, artifacts: &'static [Artifact], pack: Pack, label: &'static str) {
+fn run_download(
+    dir: PathBuf,
+    artifacts: &'static [Artifact],
+    pack: Pack,
+    label: &'static str,
+    run_id: u64,
+) {
+    let mut guard = RunningGuard::new(run_id);
     match download_missing_for(&dir, artifacts, pack, label) {
         Ok(()) => {
             set_progress(pack, None);
@@ -663,9 +707,9 @@ fn run_download(dir: PathBuf, artifacts: &'static [Artifact], pack: Pack, label:
             if matches!(pack, Pack::Ocr | Pack::Indra)
                 && let Some(callback) = OCR_PACK_READY.get()
             {
-                // Clear the flag first so a callback that checks status sees
-                // the download as finished.
-                set_running(None);
+                // Release the slot first so a callback that checks status sees
+                // the download as finished, without racing with a newer run.
+                guard.release();
                 callback();
             }
             if matches!(pack, Pack::Models | Pack::Smart) {
@@ -673,7 +717,7 @@ fn run_download(dir: PathBuf, artifacts: &'static [Artifact], pack: Pack, label:
                 // on the hashing fallback, because the registry was built once
                 // at startup and never rebuilt.
                 let changed = crate::embed::ModelRegistry::reload();
-                set_running(None);
+                guard.release();
                 if let Some(callback) = SEMANTIC_MODELS_READY.get() {
                     callback();
                 }
@@ -689,7 +733,8 @@ fn run_download(dir: PathBuf, artifacts: &'static [Artifact], pack: Pack, label:
             set_error(pack, Some(e));
         }
     }
-    set_running(None);
+    // `guard` drops here (and on any panic), clearing `running` only if this
+    // run still owns it.
 }
 
 fn download_missing_for(
@@ -729,22 +774,8 @@ fn download_missing_for(
     Ok(())
 }
 
-#[cfg(unix)]
 fn free_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
-        Some(stat.f_bavail as u64 * stat.f_frsize as u64)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn free_bytes(_path: &Path) -> Option<u64> {
-    None
+    fs4::available_space(path).ok()
 }
 
 fn download_one(
@@ -957,7 +988,8 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Removes every model artifact and resets progress/error state.
+/// Removes the base semantic model artifacts (leaving `smart/` and `visual/`
+/// subdirectories intact) and resets progress/error state.
 pub fn delete_all() -> Result<(), String> {
     if download_running() {
         return Err("A model download is in progress. Try again once it finishes.".to_string());
@@ -965,10 +997,20 @@ pub fn delete_all() -> Result<(), String> {
 
     let dir = user_models_dir();
     if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|e| format!("Failed to delete {}: {}", dir.display(), e))?;
+        for artifact in &ARTIFACTS {
+            let file_path = dir.join(artifact.name);
+            if file_path.exists() {
+                std::fs::remove_file(&file_path)
+                    .map_err(|e| format!("Failed to delete {}: {}", file_path.display(), e))?;
+            }
+            let part_path = dir.join(format!("{}.part", artifact.name));
+            if part_path.exists() {
+                let _ = std::fs::remove_file(&part_path);
+            }
+        }
+    } else {
+        ensure_dir(&dir)?;
     }
-    ensure_dir(&dir)?;
 
     let _ = crate::embed::ModelRegistry::reload();
 
@@ -1003,6 +1045,7 @@ mod tests {
     fn download_state_never_leaks_between_packs() {
         let state = DownloadState {
             running: Some(Pack::Ocr),
+            running_id: 1,
             progress: Some((
                 Pack::Ocr,
                 ModelProgress {

@@ -705,18 +705,30 @@ impl BabbageConfig {
     /// Writes `<dir>/config.json` atomically. Extracted from [`Self::save`] so
     /// tests can target a temporary directory instead of the real one.
     pub fn save_to(&self, dir: &Path) -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = dir.join("config.json");
-        let tmp_path = dir.join("config.json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("config.json.tmp.{}.{}", std::process::id(), seq));
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
 
-        {
-            let mut file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
         }
 
-        fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
 
         #[cfg(unix)]
         {
@@ -751,12 +763,31 @@ impl BabbageConfig {
     }
 
     pub fn is_extension_excluded(&self, path: &Path) -> bool {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-            return self
-                .excluded_extensions
-                .iter()
-                .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext));
+        let single_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase());
+        let file_name_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase());
+
+        for excluded in &self.excluded_extensions {
+            let norm = excluded.trim_start_matches('.').to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.contains('.') {
+                let suffix = format!(".{norm}");
+                if file_name_lower
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(&suffix))
+                {
+                    return true;
+                }
+            } else if single_ext.as_deref() == Some(norm.as_str()) {
+                return true;
+            }
         }
         false
     }
@@ -1210,5 +1241,16 @@ mod tests {
         assert!(!dir.join("config.json.tmp").exists());
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compound_excluded_extensions_are_matched() {
+        let cfg = BabbageConfig::default();
+        assert!(cfg.is_extension_excluded(Path::new("/project/app.min.js")));
+        assert!(cfg.is_extension_excluded(Path::new("/project/styles.MIN.CSS")));
+        assert!(!cfg.is_extension_excluded(Path::new("/project/app.js")));
+        assert!(!cfg.is_extension_excluded(Path::new("/project/styles.css")));
+        assert!(!cfg.is_extension_excluded(Path::new("/project/admin.js")));
+        assert!(cfg.is_extension_excluded(Path::new("/project/bundle.map")));
     }
 }

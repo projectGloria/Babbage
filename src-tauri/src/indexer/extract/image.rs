@@ -741,15 +741,56 @@ fn tesseract_ocr(path: &Path) -> crate::ocr::OcrOutcome {
             let _ = stdin.write_all(&bytes);
         });
     }
-    let Ok(output) = child.wait_with_output() else {
+    const TESSERACT_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_TESSERACT_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+
+    // Drain stdout on a dedicated thread so a full OS pipe buffer never
+    // deadlocks the child while we poll for completion or timeout.
+    let stdout_thread = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = stdout.take(MAX_TESSERACT_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = std::time::Instant::now() + TESSERACT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        if let Some(handle) = stdout_thread {
+            let _ = handle.join();
+        }
         return OcrOutcome::NoText;
     };
 
-    if !output.status.success() {
+    let stdout_bytes = stdout_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
         return OcrOutcome::NoText;
     }
 
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if text.is_empty() {
         OcrOutcome::NoText
     } else {

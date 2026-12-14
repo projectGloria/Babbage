@@ -167,11 +167,24 @@ export function ModelFilesCard() {
           <p className="font-mono text-[11px] text-subtle">{t("models.downloadingSetup")}</p>
         </div>
       ) : status?.error ? (
-        <div className="border-t border-line px-4 py-3">
-          <p className="break-words text-[11px] text-danger">{status.error}</p>
-          <p className="pt-1.5 text-[12px] leading-[18px] text-muted">
-            {t("models.retryHint")}
-          </p>
+        <div className="flex items-center justify-between gap-4 border-t border-line px-4 py-3">
+          <div className="min-w-0">
+            <p className="break-words text-[11px] text-danger">{status.error}</p>
+            {actionError && (
+              <p className="pt-1 break-words text-[11px] text-danger">{actionError}</p>
+            )}
+            <p className="pt-1 text-[12px] leading-[18px] text-muted">
+              {t("models.retryHint")}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={startDownload}
+            disabled={busy !== null}
+            className="btn btn-primary h-8 shrink-0 px-3 text-[11px]"
+          >
+            {busy === "download" ? t("models.starting") : t("models.retry")}
+          </button>
         </div>
       ) : status?.ready ? (
         <div className="flex items-center gap-1.5 border-t border-line px-4 py-3">

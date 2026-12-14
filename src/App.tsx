@@ -297,6 +297,7 @@ function App() {
 
     const trimmed = query.trim();
     if (trimmed === "") {
+      ++currentSeqRef.current;
       resultsQueryRef.current = "";
       setResults([]);
       setActiveFilters([]);
@@ -307,7 +308,8 @@ function App() {
       return;
     }
 
-    if (query.trim().startsWith("/")) {
+    if (trimmed.startsWith("/")) {
+      ++currentSeqRef.current;
       resultsQueryRef.current = "";
       setResults([]);
       setActiveFilters([]);
@@ -451,26 +453,43 @@ function App() {
   // stays where it is, like any other app. Until the config arrives, do not
   // hide: an app-mode window must never be mistaken for a launcher.
   const hideAfterOpen = config ? config.app_mode !== "app" : false;
+  const hideAfterOpenRef = useRef(hideAfterOpen);
+  hideAfterOpenRef.current = hideAfterOpen;
 
   const handleOpenFile = useCallback(async (path: string) => {
-    if (query.trim()) recordQuery(query);
+    const q = latestQueryRef.current;
+    if (q.trim()) recordQuery(q);
     try {
       await invoke("open_file", { path });
-      if (hideAfterOpen) await invoke("hide_window");
+      if (hideAfterOpenRef.current) await invoke("hide_window");
     } catch (err) {
       console.error("Open file error:", err);
     }
-  }, [hideAfterOpen, query, recordQuery]);
+  }, [recordQuery]);
 
   const handleOpenFolder = useCallback(async (path: string) => {
-    if (query.trim()) recordQuery(query);
+    const q = latestQueryRef.current;
+    if (q.trim()) recordQuery(q);
     try {
       await invoke("open_folder", { path });
-      if (hideAfterOpen) await invoke("hide_window");
+      if (hideAfterOpenRef.current) await invoke("hide_window");
     } catch (err) {
       console.error("Open folder error:", err);
     }
-  }, [hideAfterOpen, query, recordQuery]);
+  }, [recordQuery]);
+
+  const handleSelectIndex = useCallback((idx: number) => {
+    setSelectedIndex(idx);
+  }, []);
+
+  const handleRowContextMenu = useCallback((x: number, y: number, idx: number) => {
+    const res = displayResultsRef.current[idx];
+    if (res) setMenu({ x, y, result: res });
+  }, []);
+
+  const handleResultContextMenu = useCallback((x: number, y: number, result: SearchResult) => {
+    setMenu({ x, y, result });
+  }, []);
 
   const handleRunCommand = useCallback(async (cmdStr: string) => {
     try {
@@ -1223,6 +1242,13 @@ function App() {
                     placeholder={t("saveName")}
                     onChange={(e) => setSaveName(e.target.value)}
                     onKeyDown={async (e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSaveOpen(false);
+                        inputRef.current?.focus();
+                        return;
+                      }
                       if (e.key !== "Enter") return;
                       const name = saveName.trim();
                       if (!name) return;
@@ -1324,12 +1350,13 @@ function App() {
                         view === "list" ? (
                           <FileRow
                             item={{ path: res.path, filename: res.filename, file_size: res.file_size, modified: res.modified, is_dir: res.is_dir }}
+                            index={idx}
                             query={query}
                             selected={idx === selectedIndex}
                             showThumbs={showThumbs}
-                            onSelect={() => setSelectedIndex(idx)}
-                            onOpen={() => handleOpenFile(res.path)}
-                            onContextMenu={(x, y) => setMenu({ x, y, result: res })}
+                            onSelect={handleSelectIndex}
+                            onOpen={handleOpenFile}
+                            onContextMenu={handleRowContextMenu}
                           />
                         ) : (
                           <ResultItem
@@ -1338,11 +1365,11 @@ function App() {
                             index={idx}
                             isSelected={idx === selectedIndex}
                             view="grid"
-                            onSelect={() => setSelectedIndex(idx)}
-                            onOpen={() => handleOpenFile(res.path)}
-                            onReveal={() => handleOpenFolder(res.path)}
-                            onCopyPath={() => handleCopyPath(res.path)}
-                            onContextMenu={(x, y) => setMenu({ x, y, result: res })}
+                            onSelect={handleSelectIndex}
+                            onOpen={handleOpenFile}
+                            onReveal={handleOpenFolder}
+                            onCopyPath={handleCopyPath}
+                            onContextMenu={handleResultContextMenu}
                             showThumbs={showThumbs}
                           />
                         )

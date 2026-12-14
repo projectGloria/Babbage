@@ -624,14 +624,11 @@ fn check_watcher(state: &AppState) -> DoctorCheck {
                 "Starts when the current scan finishes.".to_string(),
             );
         }
-        return with_action(
-            warn(
-                ID,
-                LABEL,
-                "Watcher is not running and no scan is in progress.".to_string(),
-                None,
-            ),
-            DoctorAction::new("restart-watcher", "Restart indexing"),
+        return warn(
+            ID,
+            LABEL,
+            "Watcher is not running and no scan is in progress.".to_string(),
+            Some("Restart the Babbage daemon to resume live file watching.".to_string()),
         );
     }
 
@@ -1021,8 +1018,19 @@ fn check_external_extractors(
 pub fn run(state: &AppState) -> DoctorReport {
     let config_dir = BabbageConfig::config_dir();
 
-    let nodes = state.indexer.metadata.read().len();
-    let units = state.indexer.unit_store.read().len();
+    let (nodes, units) = if let Some(daemon) = state.daemon.as_ref()
+        && let Ok(stats) = daemon.get_stats()
+    {
+        let files = stats["index"]["files"].as_u64().unwrap_or(0) as usize;
+        let dirs = stats["index"]["dirs"].as_u64().unwrap_or(0) as usize;
+        let semantic_units = stats["index"]["semantic_units"].as_u64().unwrap_or(0) as usize;
+        (files.saturating_add(dirs), semantic_units)
+    } else {
+        (
+            state.indexer.metadata.read().len(),
+            state.indexer.unit_store.read().len(),
+        )
+    };
 
     let mut checks = vec![
         check_config_dir_writable(),

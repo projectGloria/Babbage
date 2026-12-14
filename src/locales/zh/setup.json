@@ -91,6 +91,8 @@
     "folders_other": "{{count}} 个文件夹",
     "staysLocal": "所有内容都留在本机。",
     "downloadToContinue": "下载 {{engine}} 以继续。",
+    "ocrOptional": "你稍后可以在设置中下载 OCR 模型包。",
+    "skipForNow": "暂时跳过",
     "back": "返回",
     "continue": "继续",
     "startIndexing": "开始索引"

@@ -3,11 +3,20 @@ use babbage_lib::config::BabbageConfig;
 use babbage_lib::indexer::IndexerManager;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+const MAX_REQUEST_LINE_BYTES: u64 = 1024 * 1024;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(unix)]
 fn socket_path(config_dir: &Path) -> PathBuf {
@@ -27,7 +36,7 @@ fn socket_name(config_dir: &Path) -> std::io::Result<interprocess::local_socket:
 #[cfg(windows)]
 fn socket_name(_config_dir: &Path) -> std::io::Result<interprocess::local_socket::Name<'static>> {
     use interprocess::local_socket::{GenericNamespaced, ToNsName};
-    "babbage".to_ns_name::<GenericNamespaced>()
+    babbage_lib::daemon::windows_pipe_name().to_ns_name::<GenericNamespaced>()
 }
 
 fn token_path(config_dir: &Path) -> PathBuf {
@@ -42,16 +51,20 @@ fn ensure_token(config_dir: &Path) -> std::io::Result<String> {
             return Ok(t);
         }
     }
-    // Generate a simple token from random-ish bytes using process id + time.
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("{:x}-{:x}", std::process::id(), nanos);
-    fs::write(&path, &token)?;
+    let token = babbage_lib::agent::new_connection_token();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(token.as_bytes())?;
     Ok(token)
 }
 
@@ -82,9 +95,9 @@ mod unix_cleanup {
     }
 
     extern "C" fn handle_term(_sig: libc::c_int) {
-        // `unlink` is async-signal-safe; paths were precomputed at startup.
-        cleanup_paths();
-        std::process::exit(0);
+        // Storing an atomic boolean is async-signal-safe; the accept loop
+        // notices the flag, exits cleanly, and unlinks the socket/pid files.
+        super::SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn install_signal_handlers() {
@@ -118,6 +131,8 @@ fn main() {
     install_signal_handlers();
     let config_dir = BabbageConfig::config_dir();
     let _ = fs::create_dir_all(&config_dir);
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
     let token = match ensure_token(&config_dir) {
         Ok(t) => t,
         Err(e) => {
@@ -178,33 +193,93 @@ fn main() {
     #[cfg(unix)]
     unix_cleanup::remember(&sock, &pid_path);
 
-    // Start indexer
+    // Start indexer only after first-run setup is complete, matching `lib.rs`
+    // so fresh Unix installs never crawl the entire home directory before the
+    // user picks folders in the setup wizard.
     let cfg = BabbageConfig::load();
+    let is_setup = cfg.is_setup_complete;
     let manager = Arc::new(IndexerManager::new(cfg));
     {
         // OCR the already-indexed images once the PP-OCR pack lands.
         let manager = Arc::clone(&manager);
         babbage_lib::models::on_ocr_pack_ready(move || manager.start_indexing_when_idle());
     }
-    manager.start_indexing();
+    if is_setup {
+        manager.start_indexing();
+    }
 
-    for stream in listener.incoming() {
-        match stream {
+    let _ = listener.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept);
+
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        match listener.accept() {
             Ok(stream) => {
+                let prev = ACTIVE_CLIENTS.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CLIENTS {
+                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let token = token.clone();
                 let manager = Arc::clone(&manager);
-                std::thread::spawn(move || handle_client(stream, &token, &manager));
+                if std::thread::Builder::new()
+                    .name("babbage-client".into())
+                    .spawn(move || {
+                        struct ClientGuard;
+                        impl Drop for ClientGuard {
+                            fn drop(&mut self) {
+                                ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = ClientGuard;
+                        handle_client(stream, &token, &manager);
+                    })
+                    .is_err()
+                {
+                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                }
             }
-            Err(_) => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(_) => {
+                if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
+
+    cleanup_paths();
 }
 
 fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerManager>) {
-    let buf = BufReader::new(&stream);
+    let _ = stream.set_recv_timeout(Some(CLIENT_IO_TIMEOUT));
+    let mut reader = BufReader::new(&stream);
     let mut writer = &stream;
-    for line in buf.lines() {
-        let Ok(line) = line else { break };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes_read = match reader
+            .by_ref()
+            .take(MAX_REQUEST_LINE_BYTES + 1)
+            .read_line(&mut line)
+        {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if (bytes_read as u64) > MAX_REQUEST_LINE_BYTES {
+            let _ = writeln!(
+                writer,
+                "{}",
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request too large"}})
+            );
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -451,8 +526,11 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
             }
             "index_state" => manager.state_json(),
             "shutdown" => {
-                cleanup_paths();
-                std::process::exit(0);
+                let resp = json!({"jsonrpc":"2.0","id":id,"result":{"ok":true,"shutting_down":true}});
+                let _ = writeln!(writer, "{}", resp);
+                let _ = writer.flush();
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                break;
             }
             _ => Err(format!("unknown method {}", method)),
         };

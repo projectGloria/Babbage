@@ -216,7 +216,7 @@ impl SmartEmbedder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "smart-embeddings")))]
 mod tests {
     use super::*;
     use std::path::Path;

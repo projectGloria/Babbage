@@ -81,6 +81,30 @@ impl MetadataStore {
         store
     }
 
+    pub fn new_in_dir(dir: &Path) -> Self {
+        let db = match MetadataDb::open_in_dir(dir) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                eprintln!(
+                    "[Babbage] Failed to open metadata database in {}: {}",
+                    dir.display(),
+                    e
+                );
+                None
+            }
+        };
+
+        let mut store = Self::without_db();
+        store.db = db;
+        if store.db.is_some() {
+            let loaded = store.load_from_db();
+            if loaded > 0 {
+                println!("[Babbage] Loaded {} metadata entries from database", loaded);
+            }
+        }
+        store
+    }
+
     pub fn arena(&self) -> &NodeArena {
         &self.arena
     }

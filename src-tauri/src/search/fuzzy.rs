@@ -30,7 +30,7 @@ pub fn compute_char_mask(text: &str) -> u64 {
 fn literal_terms(query: &str) -> Option<Vec<String>> {
     let mut terms = Vec::new();
     for atom in query.split_whitespace() {
-        if atom.starts_with(['!', '^', '\'']) || atom.ends_with('$') {
+        if atom.starts_with(['!', '^', '\'']) || atom.ends_with('$') || atom.contains('|') {
             return None;
         }
         // Either separator matches either: `src/app` finds `src\app`.
@@ -106,7 +106,11 @@ impl FuzzySearcher {
         // required of the name: `vite config` has to reach `vite.config.ts`.
         let mask_text: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
         let query_mask = compute_char_mask(&mask_text);
-        let match_path = trimmed.contains('/') || trimmed.contains('\\');
+        // Bypass the filename-only char-bloom prefilter whenever the query can
+        // match directory components (path separators or multi-word queries) or
+        // uses nucleo atom syntax (`!`, `^`, `'`, `$`, `|`).
+        let match_path = trimmed.contains(['/', '\\', '!', '^', '\'', '$', '|'])
+            || trimmed.chars().any(char::is_whitespace);
         let literal_terms = literal_terms(trimmed);
         let literal_terms = literal_terms.as_deref();
 
@@ -395,5 +399,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn multi_word_query_matches_across_path_and_filename() {
+        let mut target = entry("repo/src/search/fuzzy.rs");
+        target.name = "fuzzy.rs".to_string();
+        target.char_bloom = compute_char_mask(&target.name);
+        let mut other = entry("repo/src/main.rs");
+        other.name = "main.rs".to_string();
+        other.char_bloom = compute_char_mask(&other.name);
+        let entries = vec![target, other];
+        let mut searcher = FuzzySearcher::new();
+
+        // "search" is only in the directory path, not in `fuzzy.rs`.
+        let results = searcher.search("search fuzzy", &entries, &[0, 1], 50);
+        assert_eq!(names(&entries, &results), ["fuzzy.rs"]);
+    }
+
+    #[test]
+    fn nucleo_negation_atom_is_not_dropped_by_char_bloom() {
+        let mut keep = entry("repo/src/mod.rs");
+        keep.name = "mod.rs".to_string();
+        keep.char_bloom = compute_char_mask(&keep.name);
+        let mut drop_me = entry("repo/src/mod_test.rs");
+        drop_me.name = "mod_test.rs".to_string();
+        drop_me.char_bloom = compute_char_mask(&drop_me.name);
+        let entries = vec![keep, drop_me];
+        let mut searcher = FuzzySearcher::new();
+
+        let results = searcher.search("mod !test", &entries, &[0, 1], 50);
+        assert_eq!(names(&entries, &results), ["mod.rs"]);
     }
 }

@@ -20,11 +20,11 @@ interface ResultItemProps {
   index: number;
   isSelected: boolean;
   view: ResultView;
-  onSelect: () => void;
-  onOpen: () => void;
-  onReveal?: () => void;
-  onCopyPath?: () => void;
-  onContextMenu?: (x: number, y: number) => void;
+  onSelect: (index: number) => void;
+  onOpen: (path: string) => void;
+  onReveal?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
+  onContextMenu?: (x: number, y: number, result: SearchResult) => void;
   showThumbs?: boolean;
 }
 
@@ -45,21 +45,21 @@ export const ResultItem = React.memo<ResultItemProps>(
       <button
         type="button"
         role="option"
-        onClick={onSelect}
-        onDoubleClick={onOpen}
+        onClick={() => onSelect(index)}
+        onDoubleClick={() => onOpen(result.path)}
         onMouseEnter={() => setHovered(true)}
         // Hover selects (so Space previews the hovered row). mousemove, not
         // mouseenter, so rows scrolling under a still cursor during arrow-key
         // navigation don't steal the selection.
         onMouseMove={() => {
-          if (!isSelected) onSelect();
+          if (!isSelected) onSelect(index);
         }}
         onFocus={() => setHovered(true)}
         onContextMenu={(e) => {
           if (!onContextMenu) return;
           e.preventDefault();
-          onSelect();
-          onContextMenu(e.clientX, e.clientY);
+          onSelect(index);
+          onContextMenu(e.clientX, e.clientY, result);
         }}
         draggable
         onDragStart={(e) => {
@@ -110,5 +110,8 @@ export const ResultItem = React.memo<ResultItemProps>(
     prev.isSelected === next.isSelected &&
     prev.query === next.query &&
     prev.index === next.index &&
-    prev.showThumbs === next.showThumbs,
+    prev.showThumbs === next.showThumbs &&
+    prev.onSelect === next.onSelect &&
+    prev.onOpen === next.onOpen &&
+    prev.onContextMenu === next.onContextMenu,
 );
